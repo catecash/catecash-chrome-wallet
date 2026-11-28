@@ -32,7 +32,10 @@
     "https://scan-devnet.catecash.com/*",
     "https://plugin-wallet-test.catecash.com/*",
     "https://wallet.catecash.com/*",
-    "http://127.0.0.1:34777/*"
+    "http://127.0.0.1:34777/*",
+    "http://127.0.0.1:8899/*",
+    "https://api.devnet.solana.com/*",
+    "https://api.mainnet-beta.solana.com/*"
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"

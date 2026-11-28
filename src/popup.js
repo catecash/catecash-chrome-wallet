@@ -7,11 +7,15 @@ import { runIronwood, stopIronwoodWork } from './ironwood-client.js';
 import { loadScanState, saveScanState } from './ironwood-state.js';
 import { createIdleLock, lockMinutes } from './idle-lock.js';
 import { qrcode } from './qrcode.mjs';
+import { publicKeyFromSecret } from './cate-keylib.mjs';
+import { verifyAcceptedOrder, DEVNET_SWAP_PROGRAM, DEVNET_CATECOIN_MINT } from './solana-order.js';
+import { createSolanaSeed, solanaAddress, solanaBalances, sendSolana, SOLANA_CLUSTERS } from './solana-wallet.js';
 
 const $ = id => document.getElementById(id);
-const screens = ['home', 'asset', 'send', 'review', 'receive', 'shield', 'settings'];
-const titles = { home: 'Catecash', asset: 'Catecash', send: 'Send', review: 'Review send', receive: 'Receive', shield: 'Shield', settings: 'Settings' };
+const screens = ['home', 'asset', 'send', 'review', 'receive', 'shield', 'trade', 'solana', 'settings'];
+const titles = { home: 'Catecash', asset: 'Catecash', send: 'Send', review: 'Review send', receive: 'Receive', shield: 'Shield', trade: 'Trade', solana: 'Solana', settings: 'Settings' };
 let vault = null, secrets = null, network = 'mainnet', addresses = null;
+let solanaEnabled = false, solanaBackupReady = false;
 let currentScreen = 'home', reviewResolver = null;
 let shieldAddress = null, shieldBackupReady = false, scanPromise = null, scanState = null;
 let shieldRewardAvailable = false;
@@ -25,6 +29,7 @@ function view(name) {
 }
 function navigate(screen) {
   if (!screens.includes(screen) || !secrets) return;
+  if (['solana', 'trade'].includes(screen) && (!solanaEnabled || !secrets.solanaSeed)) return;
   if (currentScreen === 'review' && screen !== 'review' && reviewResolver) { const resolve = reviewResolver; reviewResolver = null; resolve(false); }
   currentScreen = screen;
   for (const name of screens) $('screen-' + name).hidden = name !== screen;
@@ -35,6 +40,27 @@ function navigate(screen) {
   notice('');
   $('wallet').scrollIntoView({ block: 'start' });
   if (screen === 'shield') loadShieldCandidate().catch(error => notice(error.message, true));
+  if (screen === 'trade') clearTradeResult();
+  if (screen === 'solana') refreshSolana().catch(error => notice(error.message, true));
+}
+function updateSolanaVisibility() {
+  $('solana-home').hidden = !solanaEnabled || !secrets?.solanaSeed;
+  document.querySelectorAll('[data-screen="trade"]').forEach(button => { button.hidden = !solanaEnabled || !secrets?.solanaSeed; });
+  $('solana-enabled').checked = solanaEnabled;
+  $('solana-backup-note').hidden = !solanaEnabled || solanaBackupReady;
+  $('solana-copy').disabled = !solanaBackupReady;
+  $('solana-send-form').querySelector('button[type="submit"]').disabled = !solanaBackupReady;
+}
+async function refreshSolana() {
+  if (!solanaEnabled || !secrets?.solanaSeed) return;
+  const activeSecrets = secrets, cluster = $('solana-network').value;
+  const owner = await solanaAddress(activeSecrets.solanaSeed);
+  $('solana-address').textContent = owner;
+  $('solana-sol').textContent = 'Loading…'; $('solana-catecoin').textContent = 'Loading…';
+  const balance = await solanaBalances(activeSecrets.solanaSeed, cluster);
+  if (secrets !== activeSecrets || $('solana-network').value !== cluster) return;
+  $('solana-sol').textContent = formatUnits(balance.sol.toString(), 9) + ' SOL';
+  $('solana-catecoin').textContent = formatUnits(balance.catecoin.toString(), 6) + ' ' + SOLANA_CLUSTERS[cluster].token;
 }
 async function run(button, action) { button.disabled = true; try { await action(); } catch (error) { notice(error?.message || 'Something went wrong.', true); } finally { button.disabled = false; } }
 function updateDetail() {
@@ -105,6 +131,21 @@ async function prepareShieldSecrets(opened, password, creating = false) {
 function updateSendForm() {
   $('send-network-note').textContent = 'Catecash ' + CATE_NETWORKS[network].label;
 }
+function clearTradeResult() { $('trade-result').hidden = true; }
+function showTradeOrder(order) {
+  $('trade-cate').textContent = formatUnits(order.cateAtoms, 8);
+  $('trade-token').textContent = formatUnits(order.tokenAtoms, 6);
+  $('trade-id').textContent = order.id;
+  $('trade-recipient').textContent = order.takerTokenAccount;
+  $('trade-claim-key').textContent = order.makerCateClaimKey;
+  $('trade-hash').textContent = order.secretHash;
+  $('trade-refund-height').textContent = `${order.cateRefundHeight} · ${order.cateRefundHeight - order.cateTipHeight} blocks left`;
+  $('trade-expiry').textContent = new Date(order.expiry * 1000).toLocaleString();
+  $('trade-refund-time').textContent = new Date(order.tokenRefundTime * 1000).toLocaleString();
+  $('trade-slot').textContent = `Confirmed at Solana slot ${order.slot}`;
+  $('trade-token-label').textContent = order.tokenLabel;
+  $('trade-result').hidden = false;
+}
 function updateReceive() {
   if (!addresses) return;
   $('receive-network').textContent = 'Catecash ' + CATE_NETWORKS[network].label;
@@ -164,6 +205,8 @@ async function copyAddress() { if (!secrets || !addresses) return; await navigat
 
 async function enterWallet(nextSecrets) {
   secrets = nextSecrets; $('keys').hidden = true; $('keys').textContent = '';
+  if (secrets.solanaSeed) await solanaAddress(secrets.solanaSeed);
+  updateSolanaVisibility();
   $('cate-network').value = network;
   addresses = await accountAddresses(secrets, network);
   try { shieldAddress = await runIronwood('address', { network, shield_seed_hex: secrets.shieldSeed }); }
@@ -172,6 +215,7 @@ async function enterWallet(nextSecrets) {
   $('shield-copy').disabled = !shieldBackupReady || !shieldAddress;
   updateShieldControls();
   updateSendForm(); updateReceive(); updateDetail();
+  clearTradeResult();
   idleLock.start();
   view('wallet'); navigate('home');
   if (!shieldAddress) notice('Ironwood engine is unavailable. Transparent funds remain accessible.', true);
@@ -219,9 +263,11 @@ $('restore-file').addEventListener('change', event => { run($('restore-locked'),
   const candidate = JSON.parse(await file.text()); const password = prompt('Enter the password for this encrypted backup:');
   if (password === null) return;
   const opened = await decryptVault(candidate, password); await accountAddresses(opened, network);
+  if (opened.solanaSeed) await solanaAddress(opened.solanaSeed);
   if (vault && !confirm('Replace this browser’s existing wallet with the imported backup? Save its backup first.')) return;
-  await chrome.storage.local.set({ vault: candidate, cateNetwork: network, shieldBackupReady: Boolean(opened.shieldSeed) });
+  await chrome.storage.local.set({ vault: candidate, cateNetwork: network, shieldBackupReady: Boolean(opened.shieldSeed), solanaEnabled: false, solanaBackupReady: Boolean(opened.solanaSeed) });
   vault = candidate; shieldBackupReady = Boolean(opened.shieldSeed);
+  solanaEnabled = false; solanaBackupReady = Boolean(opened.solanaSeed);
   await chrome.storage.local.remove(['ironwoodScan_mainnet', 'ironwoodScan_testnet', 'ironwoodScan_devnet']);
   await chrome.storage.local.remove(['ironwoodPending_mainnet', 'ironwoodPending_testnet', 'ironwoodPending_devnet']);
   const { prepared } = await prepareShieldSecrets(opened, password);
@@ -232,15 +278,49 @@ function lockWallet(message = 'Wallet locked.') {
   stopIronwoodWork(); scanState = null; scanPromise = null; shieldAddress = null; shieldRewardAvailable = false;
   if (reviewResolver) { const resolve = reviewResolver; reviewResolver = null; resolve(false); }
   secrets = null; addresses = null; $('keys').textContent = ''; $('keys').hidden = true;
+  $('solana-address').textContent = '—'; $('solana-send-form').reset();
   $('receive-qr').replaceChildren();
   updateBalance('—');
   $('cate-send-form').reset();
+  clearTradeResult();
   currentScreen = 'home'; view('locked'); notice(message);
 }
 $('lock').addEventListener('click', () => lockWallet());
 for (const name of ['pointerdown', 'keydown']) document.addEventListener(name, () => idleLock.activity());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) idleLock.check(); });
 $('refresh').addEventListener('click', event => run(event.currentTarget, refresh));
+$('solana-enabled').addEventListener('change', event => run(event.currentTarget, async () => {
+  const enabled = event.currentTarget.checked;
+  if (enabled && !secrets.solanaSeed) {
+    const password = prompt('Enter the wallet password to add a Solana account to your encrypted backup:');
+    if (password === null) { event.currentTarget.checked = false; return; }
+    await decryptVault(vault, password);
+    const next = { ...secrets, solanaSeed: createSolanaSeed() };
+    const encrypted = await encryptVault(next, password);
+    await chrome.storage.local.set({ vault: encrypted, solanaEnabled: true, solanaBackupReady: false });
+    vault = encrypted; secrets = next; solanaBackupReady = false;
+  } else await chrome.storage.local.set({ solanaEnabled: enabled });
+  solanaEnabled = enabled; updateSolanaVisibility();
+  notice(enabled && !solanaBackupReady ? 'Download a new encrypted backup before receiving Solana assets.' : enabled ? 'Solana wallet enabled.' : 'Solana wallet hidden. Its key remains in the encrypted backup.');
+}).finally(() => { event.currentTarget.checked = solanaEnabled; }));
+$('solana-network').addEventListener('change', event => run(event.currentTarget, refreshSolana));
+$('solana-copy').addEventListener('click', event => run(event.currentTarget, async () => {
+  if (!solanaBackupReady) throw new Error('Download the encrypted backup first.');
+  await navigator.clipboard.writeText($('solana-address').textContent);
+  notice('Solana address copied.');
+}));
+$('solana-send-form').addEventListener('submit', event => { event.preventDefault(); run(event.submitter, async () => {
+  if (!solanaBackupReady || !secrets?.solanaSeed || !solanaEnabled) throw new Error('Back up and enable the Solana account first.');
+  const cluster = $('solana-network').value, asset = $('solana-asset').value;
+  const recipient = $('solana-to').value.trim(), amount = $('solana-amount').value.trim();
+  if (!confirm(`Send ${amount} ${asset} on Solana ${cluster} to ${recipient}? A network fee is paid in SOL. This cannot be reversed.`)) return;
+  const activeSecrets = secrets;
+  const signature = await sendSolana(activeSecrets.solanaSeed, cluster, asset, recipient, amount);
+  if (secrets !== activeSecrets) return;
+  $('solana-send-form').reset();
+  notice(`Solana transaction submitted: ${signature}`);
+  await refreshSolana();
+}); });
 $('back').addEventListener('click', () => navigate(currentScreen === 'review' ? 'send' : currentScreen === 'asset' ? 'home' : 'home'));
 document.querySelectorAll('[data-screen]').forEach(button => button.addEventListener('click', () => navigate(button.dataset.screen)));
 document.querySelectorAll('[data-asset]').forEach(button => button.addEventListener('click', () => { updateDetail(); navigate('asset'); }));
@@ -277,6 +357,40 @@ $('shield-confirm').addEventListener('click', event => run(event.currentTarget, 
 }));
 $('detail-copy').addEventListener('click', () => run($('detail-copy'), copyAddress));
 $('receive-copy').addEventListener('click', () => run($('receive-copy'), copyAddress));
+$('trade-order-form').addEventListener('submit', event => { event.preventDefault(); run(event.submitter, async () => {
+  if (!secrets || network !== 'devnet') throw new Error('Select Catecash Devnet in Settings for the swap rehearsal.');
+  clearTradeResult();
+  const activeSecrets = secrets;
+  const privateKey = Uint8Array.from(activeSecrets.cateKey.match(/.{2}/g), byte => parseInt(byte, 16));
+  let cateRefundKey;
+  try { cateRefundKey = Array.from(publicKeyFromSecret(privateKey), byte => byte.toString(16).padStart(2, '0')).join(''); }
+  finally { privateKey.fill(0); }
+  const solanaNetwork = $('trade-solana-network').value;
+  const settings = { orderAddress: $('trade-order').value.trim(),
+    programId: solanaNetwork === 'devnet' ? DEVNET_SWAP_PROGRAM : $('trade-program').value.trim(),
+    mint: solanaNetwork === 'devnet' ? DEVNET_CATECOIN_MINT : $('trade-mint').value.trim(),
+    cateNetwork: network, cateRefundKey, solanaNetwork };
+  const order = await verifyAcceptedOrder(settings);
+  if (order.taker !== await solanaAddress(activeSecrets.solanaSeed)) throw new Error('This swap belongs to a different Solana account.');
+  const cateStatus = await gatewayStatus('devnet');
+  if (cateStatus.height >= order.cateRefundHeight) throw new Error('The CATE refund height has already arrived.');
+  if (secrets !== activeSecrets || network !== 'devnet') return;
+  await chrome.storage.local.set({ localTradeConfig: { orderAddress: settings.orderAddress, programId: settings.programId,
+    mint: settings.mint, solanaNetwork } });
+  showTradeOrder({ ...order, cateTipHeight: cateStatus.height });
+  notice(`Accepted order verified against ${solanaNetwork === 'devnet' ? 'Solana Devnet' : 'the local Solana validator'}.`);
+}); });
+function updateTradeNetwork() {
+  const local = $('trade-solana-network').value === 'local';
+  $('trade-local-fields').hidden = !local;
+  $('trade-mode').textContent = local ? 'LOCAL TEST' : 'DEVNET TEST';
+  $('trade-check-label').textContent = local ? 'Verify on local validator' : 'Verify on Solana Devnet';
+  $('trade-info-text').textContent = local
+    ? 'Local validator rehearsal with a mock mint. No public swap is live.'
+    : 'Solana Devnet uses mock Catecoin with no cash value. CATE funding remains unavailable until refund recovery is built.';
+  clearTradeResult();
+}
+$('trade-solana-network').addEventListener('change', updateTradeNetwork);
 $('cate-network').addEventListener('change', event => run(event.currentTarget, async () => {
   const selectedNetwork = $('cate-network').value;
   if (!CATE_NETWORKS[selectedNetwork]) throw new Error('Unknown network.');
@@ -285,6 +399,7 @@ $('cate-network').addEventListener('change', event => run(event.currentTarget, a
   await chrome.storage.local.set({ cateNetwork: selectedNetwork });
   if (!secrets) return;
   network = selectedNetwork; addresses = selectedAddresses;
+  clearTradeResult();
   try { shieldAddress = await runIronwood('address', { network, shield_seed_hex: secrets.shieldSeed }); }
   catch { shieldAddress = null; }
   $('shield-address').textContent = shieldAddress ?? 'Ironwood engine unavailable';
@@ -370,6 +485,7 @@ $('download-backup').addEventListener('click', () => {
   const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'catecash-wallet-backup.json'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   shieldBackupReady = true; chrome.storage.local.set({ shieldBackupReady: true });
+  if (secrets?.solanaSeed) { solanaBackupReady = true; chrome.storage.local.set({ solanaBackupReady: true }); updateSolanaVisibility(); }
   $('shield-copy').disabled = false; updateShieldControls();
   notice('Encrypted backup downloaded. Keep its password separately.');
 });
@@ -382,12 +498,18 @@ $('show-keys').addEventListener('click', event => run(event.currentTarget, async
   $('keys').hidden = false;
 }));
 (async () => { try {
-  const saved = await chrome.storage.local.get(['vault', 'cateNetwork', 'lockMinutes', 'openMode', 'shieldBackupReady']); vault = saved.vault ?? null;
+  const saved = await chrome.storage.local.get(['vault', 'cateNetwork', 'lockMinutes', 'openMode', 'shieldBackupReady', 'solanaEnabled', 'solanaBackupReady', 'localTradeConfig']); vault = saved.vault ?? null;
   shieldBackupReady = saved.shieldBackupReady === true;
+  solanaEnabled = saved.solanaEnabled === true; solanaBackupReady = saved.solanaBackupReady === true;
   network = CATE_NETWORKS[saved.cateNetwork] ? saved.cateNetwork : 'mainnet';
   const minutes = lockMinutes(saved.lockMinutes);
   $('lock-minutes').value = String(minutes);
   if ($('open-mode')) $('open-mode').value = saved.openMode === 'popup' ? 'popup' : 'sidepanel';
+  for (const [id, field] of [['trade-order', 'orderAddress'], ['trade-program', 'programId'], ['trade-mint', 'mint']]) {
+    if (typeof saved.localTradeConfig?.[field] === 'string') $(id).value = saved.localTradeConfig[field];
+  }
+  $('trade-solana-network').value = saved.localTradeConfig?.solanaNetwork === 'local' ? 'local' : 'devnet';
+  updateTradeNetwork();
   idleLock.configure(minutes);
   view(vault ? 'locked' : 'setup');
 } catch { notice('Browser storage is unavailable.', true); view('setup'); } })();
