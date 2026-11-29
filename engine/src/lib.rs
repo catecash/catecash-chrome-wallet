@@ -12,6 +12,7 @@ use zcash_transparent::bundle::{OutPoint, TxOut};
 
 mod ironwood;
 mod ironwood_scan;
+pub mod swap;
 
 #[derive(Clone, Copy)]
 enum CateNetwork {
@@ -93,6 +94,7 @@ pub struct Utxo {
 pub struct SpendResult {
     pub network: String,
     pub raw_hex: String,
+    pub txid: String,
     pub fee: String,
     pub amount: String,
     pub change: String,
@@ -115,11 +117,16 @@ fn decode_address(encoded: &str, network: CateNetwork) -> Result<TransparentAddr
         .with_check(None)
         .into_vec()
         .map_err(|_| "invalid Catecash address")?;
-    if bytes.len() != 22 || bytes[..2] != network.prefix() {
-        return Err("destination must be a P2PKH address on the selected network".into());
-    }
+    if bytes.len() != 22 { return Err("invalid Catecash address length".into()); }
     let hash: [u8; 20] = bytes[2..].try_into().map_err(|_| "invalid address hash")?;
-    Ok(TransparentAddress::PublicKeyHash(hash))
+    if bytes[..2] == network.prefix() { return Ok(TransparentAddress::PublicKeyHash(hash)); }
+    let script_prefix = match network {
+        CateNetwork::Devnet => zcash_protocol::constants::catecash_devnet::B58_SCRIPT_ADDRESS_PREFIX,
+        CateNetwork::Testnet => zcash_protocol::constants::catecash_testnet::B58_SCRIPT_ADDRESS_PREFIX,
+        CateNetwork::Mainnet => zcash_protocol::constants::catecash_mainnet::B58_SCRIPT_ADDRESS_PREFIX,
+    };
+    if bytes[..2] == script_prefix { return Ok(TransparentAddress::ScriptHash(hash)); }
+    Err("destination must be on the selected network".into())
 }
 
 fn encode_address(address: &TransparentAddress, network: CateNetwork) -> Result<String, String> {
@@ -288,6 +295,7 @@ pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
     Ok(SpendResult {
         network: network.label().into(),
         raw_hex: hex::encode(raw),
+        txid: result.transaction().txid().to_string(),
         fee: fee.to_string(),
         amount: amount.to_string(),
         change: change.to_string(),
@@ -372,6 +380,48 @@ pub unsafe extern "C" fn sign_json(pointer: *mut u8, size: usize) -> *mut u8 {
             Err(error) => serde_json::json!({ "error": error }),
         },
         Err(_) => serde_json::json!({ "error": "invalid signer request" }),
+    };
+    frame_response(response)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn swap_prepare_json(pointer: *mut u8, size: usize) -> *mut u8 {
+    if pointer.is_null() || size == 0 || size > 100_000 { return std::ptr::null_mut(); }
+    let input = unsafe { std::slice::from_raw_parts(pointer, size) };
+    let response = match serde_json::from_slice::<swap::SwapPrepareRequest>(input) {
+        Ok(request) => match swap::prepare(request) {
+            Ok(result) => serde_json::json!({ "ok": result }),
+            Err(error) => serde_json::json!({ "error": error }),
+        },
+        Err(_) => serde_json::json!({ "error": "invalid swap request" }),
+    };
+    frame_response(response)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn swap_claim_json(pointer: *mut u8, size: usize) -> *mut u8 {
+    if pointer.is_null() || size == 0 || size > 500_000 { return std::ptr::null_mut(); }
+    let input = unsafe { std::slice::from_raw_parts(pointer, size) };
+    let response = match serde_json::from_slice::<swap::SwapClaimRequest>(input) {
+        Ok(request) => match swap::claim(request) {
+            Ok(result) => serde_json::json!({ "ok": result }),
+            Err(error) => serde_json::json!({ "error": error }),
+        },
+        Err(_) => serde_json::json!({ "error": "invalid swap claim request" }),
+    };
+    frame_response(response)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn swap_lock_json(pointer: *mut u8, size: usize) -> *mut u8 {
+    if pointer.is_null() || size == 0 || size > 100_000 { return std::ptr::null_mut(); }
+    let input = unsafe { std::slice::from_raw_parts(pointer, size) };
+    let response = match serde_json::from_slice::<swap::SwapLockRequest>(input) {
+        Ok(request) => match swap::lock_details(request) {
+            Ok(result) => serde_json::json!({ "ok": result }),
+            Err(error) => serde_json::json!({ "error": error }),
+        },
+        Err(_) => serde_json::json!({ "error": "invalid swap lock request" }),
     };
     frame_response(response)
 }

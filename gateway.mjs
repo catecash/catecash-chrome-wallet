@@ -98,6 +98,41 @@ export function createGateway({ rpc, network = 'devnet' }) {
       if (request.method === 'GET' && url.pathname === '/status') {
         return send(200, { chain: config.chain, genesis: config.genesis, height: await verifiedTip() });
       }
+      const transactionMatch = url.pathname.match(/^\/tx\/([0-9a-fA-F]{64})$/);
+      if (request.method === 'GET' && transactionMatch) {
+        const height = await verifiedTip();
+        const txid = transactionMatch[1].toLowerCase();
+        const transaction = await rpc('getrawtransaction', [txid, 1]);
+        if (String(transaction?.txid).toLowerCase() !== txid ||
+            !Number.isSafeInteger(transaction.confirmations) || transaction.confirmations < 0 ||
+            !Array.isArray(transaction.vin) || transaction.vin.length > 100 ||
+            !Array.isArray(transaction.vout) || transaction.vout.length > 100 ||
+            typeof transaction.hex !== 'string' || transaction.hex.length > 200_000 || !HEX.test(transaction.hex)) {
+          throw new Error('Invalid transaction response.');
+        }
+        return send(200, { chain: config.chain, genesis: config.genesis, height,
+          txid, confirmations: transaction.confirmations, raw_hex: transaction.hex,
+          vin: transaction.vin.map(input => ({ txid: input.txid, vout: input.vout, script_sig_hex: input.scriptSig?.hex })),
+          vout: transaction.vout.map(output => ({ index: output.n, value: String(output.valueZat), script_hex: output.scriptPubKey?.hex })) });
+      }
+      const addressTxidsMatch = url.pathname.match(/^\/address-txids\/([^/]+)$/);
+      if (request.method === 'GET' && addressTxidsMatch) {
+        const address = decodeURIComponent(addressTxidsMatch[1]);
+        const start = Number(url.searchParams.get('start'));
+        const end = Number(url.searchParams.get('end'));
+        const tip = await verifiedTip();
+        if (!ADDRESS.test(address) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+            start < 1 || end < start || end > tip || end - start > 10_000) {
+          return send(400, { error: 'Invalid address transaction range.' });
+        }
+        const txids = await rpc('getaddresstxids', [{ addresses: [address], start, end }]);
+        if (!Array.isArray(txids) || txids.length > 100 ||
+            txids.some(txid => !/^[0-9a-fA-F]{64}$/.test(String(txid)))) {
+          throw new Error('Invalid address transaction index.');
+        }
+        return send(200, { chain: config.chain, genesis: config.genesis, height: tip,
+          address, start, end, txids });
+      }
       if (request.method === 'GET' && url.pathname === '/shield-checkpoint') {
         const height = Math.max(1, (await verifiedTip()) - 10);
         const [hash, tree] = await Promise.all([
@@ -185,7 +220,7 @@ export function createGateway({ rpc, network = 'devnet' }) {
           hash, raw_hex: rawHex, tree_state_hex: treeState });
       }
       if (request.method === 'POST' && url.pathname === '/broadcast') {
-        if (!extensionOrigin) return send(403, { error: 'Browser extension origin required.' });
+        if (origin && !extensionOrigin) return send(403, { error: 'Browser extension or native wallet required.' });
         if (request.headers['content-type']?.split(';')[0] !== 'application/json') return send(415, { error: 'JSON required.' });
         let text = '';
         for await (const chunk of request) {

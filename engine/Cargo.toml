@@ -15,6 +15,8 @@ zcash_transparent = { version = "=0.11.0", features = ["transparent-inputs"] }
 secp256k1 = "0.33"
 bs58 = { version = "0.5", features = ["check"] }
 hex = "0.4"
+sha2 = "0.10"
+zcash_script = "0.6.1"
 rand = "0.10"
 rand_chacha = "0.10"
 sapling-crypto = "0.9.0"

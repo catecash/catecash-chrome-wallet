@@ -2,14 +2,16 @@ import { createAccounts, accountAddresses, cateWif, withShieldAccount } from './
 import { encryptVault, decryptVault } from './vault.js';
 import { CATE_NETWORKS, cateBalance, formatUnits } from './networks.js';
 import { loadSigner } from './cate-signer.js';
-import { spendableUtxos, broadcastCate, shieldSetup, shieldBlock, shieldCheckpoint, gatewayStatus } from './cate-gateway.js';
+import { spendableUtxos, broadcastCate, cateTransaction, shieldSetup, shieldBlock, shieldCheckpoint, gatewayStatus } from './cate-gateway.js';
 import { runIronwood, stopIronwoodWork } from './ironwood-client.js';
 import { loadScanState, saveScanState } from './ironwood-state.js';
 import { createIdleLock, lockMinutes } from './idle-lock.js';
 import { qrcode } from './qrcode.mjs';
 import { publicKeyFromSecret } from './cate-keylib.mjs';
-import { verifyAcceptedOrder, DEVNET_SWAP_PROGRAM, DEVNET_CATECOIN_MINT } from './solana-order.js';
+import { verifyOpenMainnetOrder, verifyMatchedMainnetOrder, readMainnetOrder } from './solana-order.js';
 import { createSolanaSeed, solanaAddress, solanaBalances, sendSolana, SOLANA_CLUSTERS } from './solana-wallet.js';
+import { postMainnetSwap, acceptMainnetSwap, claimMainnetSwap, recoverMainnetSwap, mainnetOrderAddress } from './solana-swap.js';
+import { findRevealedSwapSecret } from './swap-claim.js';
 
 const $ = id => document.getElementById(id);
 const screens = ['home', 'asset', 'send', 'review', 'receive', 'shield', 'trade', 'solana', 'settings'];
@@ -19,6 +21,7 @@ let solanaEnabled = false, solanaBackupReady = false;
 let currentScreen = 'home', reviewResolver = null;
 let shieldAddress = null, shieldBackupReady = false, scanPromise = null, scanState = null;
 let shieldRewardAvailable = false;
+let tradeOffer = null;
 const idleLock = createIdleLock(() => lockWallet('Wallet locked after inactivity.'));
 
 function notice(message, error = false) { $('notice').textContent = message; $('notice').classList.toggle('error', error); }
@@ -30,6 +33,7 @@ function view(name) {
 function navigate(screen) {
   if (!screens.includes(screen) || !secrets) return;
   if (['solana', 'trade'].includes(screen) && (!solanaEnabled || !secrets.solanaSeed)) return;
+  if (screen === 'trade' && network !== 'mainnet') return;
   if (currentScreen === 'review' && screen !== 'review' && reviewResolver) { const resolve = reviewResolver; reviewResolver = null; resolve(false); }
   currentScreen = screen;
   for (const name of screens) $('screen-' + name).hidden = name !== screen;
@@ -40,12 +44,12 @@ function navigate(screen) {
   notice('');
   $('wallet').scrollIntoView({ block: 'start' });
   if (screen === 'shield') loadShieldCandidate().catch(error => notice(error.message, true));
-  if (screen === 'trade') clearTradeResult();
+  if (screen === 'trade') { clearTradeResult(); renderSwapRecords(); }
   if (screen === 'solana') refreshSolana().catch(error => notice(error.message, true));
 }
 function updateSolanaVisibility() {
   $('solana-home').hidden = !solanaEnabled || !secrets?.solanaSeed;
-  document.querySelectorAll('[data-screen="trade"]').forEach(button => { button.hidden = !solanaEnabled || !secrets?.solanaSeed; });
+  document.querySelectorAll('[data-screen="trade"]').forEach(button => { button.hidden = network !== 'mainnet' || !solanaEnabled || !secrets?.solanaSeed; });
   $('solana-enabled').checked = solanaEnabled;
   $('solana-backup-note').hidden = !solanaEnabled || solanaBackupReady;
   $('solana-copy').disabled = !solanaBackupReady;
@@ -133,18 +137,197 @@ function updateSendForm() {
 }
 function clearTradeResult() { $('trade-result').hidden = true; }
 function showTradeOrder(order) {
+  $('trade-result').querySelector('.trade-result-head strong').textContent = order.status === 0 ? 'Available and funded' : 'Accepted and funded';
   $('trade-cate').textContent = formatUnits(order.cateAtoms, 8);
   $('trade-token').textContent = formatUnits(order.tokenAtoms, 6);
   $('trade-id').textContent = order.id;
-  $('trade-recipient').textContent = order.takerTokenAccount;
+  $('trade-recipient').textContent = order.status === 0 ? 'Your Solana account after acceptance' : order.takerTokenAccount;
   $('trade-claim-key').textContent = order.makerCateClaimKey;
   $('trade-hash').textContent = order.secretHash;
-  $('trade-refund-height').textContent = `${order.cateRefundHeight} · ${order.cateRefundHeight - order.cateTipHeight} blocks left`;
+  const refundHeight = order.cateRefundHeight || order.plannedRefundHeight;
+  $('trade-refund-height').textContent = refundHeight ? `${refundHeight} · ${refundHeight - order.cateTipHeight} blocks left` : 'Set on acceptance';
   $('trade-expiry').textContent = new Date(order.expiry * 1000).toLocaleString();
   $('trade-refund-time').textContent = new Date(order.tokenRefundTime * 1000).toLocaleString();
   $('trade-slot').textContent = `Confirmed at Solana slot ${order.slot}`;
   $('trade-token-label').textContent = order.tokenLabel;
   $('trade-result').hidden = false;
+}
+const randomHex = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
+const hexFrom = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+async function sha256Hex(hex) {
+  return hexFrom(new Uint8Array(await crypto.subtle.digest('SHA-256',
+    Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16)))));
+}
+function catePublicKey(secretHex) {
+  const bytes = Uint8Array.from(secretHex.match(/../g), pair => parseInt(pair, 16));
+  try { return hexFrom(publicKeyFromSecret(bytes)); }
+  finally { bytes.fill(0); }
+}
+function swapRecords() { return Array.isArray(secrets?.swaps) ? secrets.swaps : []; }
+function downloadSwapBackup(encrypted, orderId) {
+  const blob = new Blob([JSON.stringify(encrypted, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob), link = document.createElement('a');
+  link.href = url; link.download = `catecash-swap-backup-${orderId.slice(0, 8)}.json`;
+  link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function saveSwapRecord(record) {
+  if (swapRecords().some(item => item.orderAddress === record.orderAddress)) {
+    throw new Error('This order already has a saved recovery record.');
+  }
+  const password = prompt('Enter the wallet password to encrypt and back up this swap recovery record:');
+  if (password === null) return false;
+  const opened = await decryptVault(vault, password);
+  if (opened.cateKey !== secrets?.cateKey || opened.solanaSeed !== secrets?.solanaSeed) {
+    throw new Error('Unlocked wallet changed. Lock and reopen it before swapping.');
+  }
+  const next = { ...secrets, swaps: [...swapRecords(), record] };
+  const encrypted = await encryptVault(next, password);
+  await chrome.storage.local.set({ vault: encrypted });
+  vault = encrypted; secrets = next;
+  downloadSwapBackup(encrypted, record.orderId);
+  renderSwapRecords();
+  return true;
+}
+function renderSwapRecords() {
+  const root = $('trade-records');
+  root.replaceChildren();
+  const records = swapRecords();
+  if (!records.length) { const empty = document.createElement('p'); empty.className = 'muted';
+    empty.textContent = 'No swaps saved in this wallet.'; root.append(empty); return; }
+  for (const record of records) {
+    const card = document.createElement('div'); card.className = 'trade-saved-item';
+    const label = document.createElement('strong');
+    label.textContent = record.role === 'maker' ? 'Offer 100 Catecoin → 1 CATE' : 'Pay 1 CATE → 100 Catecoin';
+    const code = document.createElement('code'); code.textContent = record.orderAddress;
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'secondary wide';
+    button.textContent = 'Check and continue'; button.addEventListener('click', () => run(button, () => continueSwap(record)));
+    card.append(label, code, button); root.append(card);
+  }
+}
+async function acceptAndFundSwap(record) {
+  const activeSecrets = secrets;
+  const status = await gatewayStatus('mainnet');
+  if (status.height >= record.refundHeight - 60) throw new Error('CATE refund height is too close. Prepare a fresh offer.');
+  const open = await verifyOpenMainnetOrder(record.orderAddress);
+  if (open.id !== record.orderId || open.secretHash !== record.secretHash ||
+      open.makerCateClaimKey !== record.makerCateClaimKey) throw new Error('Offer changed after refund preparation.');
+  if (!confirm('Accept this Mainnet order and lock 1 CATE? Your encrypted backup must contain the saved refund transaction.')) return;
+  if (secrets !== activeSecrets) return;
+  const accepted = await acceptMainnetSwap(activeSecrets.solanaSeed, record.orderAddress,
+    record.cateRefundKey, record.refundHeight);
+  if (accepted.order.cateRefundHeight !== record.refundHeight) throw new Error('Accepted CATE refund terms changed.');
+  const txid = await broadcastCate('mainnet', record.fundingHex);
+  if (txid.toLowerCase() !== record.fundingTxid) throw new Error('CATE gateway returned a different lock transaction.');
+  notice(`CATE lock submitted: ${txid}. Check this swap again after the maker claims CATE.`);
+}
+async function continueTakerSwap(record, order) {
+  const activeSecrets = secrets;
+  const owner = await solanaAddress(activeSecrets.solanaSeed);
+  if (order.status === 0) { await acceptAndFundSwap(record); return; }
+  if (![1, 2, 4].includes(order.status) || order.taker !== owner ||
+      order.cateRefundKey !== record.cateRefundKey || order.cateRefundHeight !== record.refundHeight ||
+      order.secretHash !== record.secretHash) throw new Error('Onchain swap does not match this recovery record.');
+  if (order.status === 2) { notice('This swap has settled. Your Catecoin was released.'); await refreshSolana(); return; }
+  let funding;
+  try { funding = await cateTransaction('mainnet', record.fundingTxid); }
+  catch {
+    const tip = await gatewayStatus('mainnet');
+    if (tip.height >= record.refundHeight - 60 || Date.now() / 1000 >= order.expiry - 15 * 60) {
+      throw new Error('The CATE lock was not found and its safe funding window has closed. Do not broadcast it.');
+    }
+    if (!confirm('Solana acceptance is finalized, but the CATE lock is not visible. Broadcast the saved CATE funding transaction now?')) return;
+    const txid = await broadcastCate('mainnet', record.fundingHex);
+    if (txid.toLowerCase() !== record.fundingTxid) throw new Error('CATE gateway returned a different lock transaction.');
+    notice(`CATE lock submitted: ${txid}`); return;
+  }
+  if (funding.vout?.[0]?.value !== '100000000' ||
+      funding.vout[0].script_hex?.toLowerCase() !== record.lockScriptHex) {
+    throw new Error('CATE lock on chain does not match the saved HTLC.');
+  }
+  const revealed = await findRevealedSwapSecret({
+    fundingTxid: record.fundingTxid, lockAddress: record.lockAddress,
+    lockScriptHex: record.lockScriptHex, redeemScriptHex: record.redeemScriptHex,
+    cateAtoms: 100_000_000, secretHash: record.secretHash
+  });
+  if (revealed && order.status === 1) {
+    if (!confirm('The maker claimed CATE and revealed the secret. Claim your 100 Catecoin now?')) return;
+    if (secrets !== activeSecrets) return;
+    const result = await claimMainnetSwap(activeSecrets.solanaSeed, record.orderAddress,
+      record.cateRefundKey, revealed.secret);
+    notice(`100 Catecoin claim finalized: ${result.signature}`);
+    await refreshSolana(); return;
+  }
+  const tip = await gatewayStatus('mainnet');
+  if (tip.height >= record.refundHeight && order.status !== 2) {
+    if (!confirm('The CATE refund height has arrived. Broadcast your saved CATE refund?')) return;
+    const txid = await broadcastCate('mainnet', record.refundHex);
+    if (txid.toLowerCase() !== record.refundTxid) throw new Error('CATE refund transaction ID changed.');
+    notice(`CATE refund submitted: ${txid}`); return;
+  }
+  notice(`CATE lock has ${funding.confirmations} confirmations. Waiting for the maker's CATE claim.`);
+}
+async function continueMakerSwap(record, order) {
+  const activeSecrets = secrets;
+  const owner = await solanaAddress(activeSecrets.solanaSeed);
+  if (order.maker !== owner || order.id !== record.orderId ||
+      order.secretHash !== record.secretHash || order.makerCateClaimKey !== record.makerCateClaimKey) {
+    throw new Error('Onchain offer does not match this wallet.');
+  }
+  if (order.status === 0) {
+    if (!confirm('Offer is open. Press OK to keep it posted, or Cancel to recover the 100 Catecoin.')) {
+      const recovered = await recoverMainnetSwap(activeSecrets.solanaSeed, record.orderAddress, record.orderId, 'cancel');
+      notice(`Open offer canceled and Catecoin recovered: ${recovered.signature}`); return;
+    }
+    notice(`Offer is open. Share this Solana order address: ${record.orderAddress}`); return;
+  }
+  if (order.status === 2) { notice('This offer settled. The taker claimed the 100 Catecoin.'); return; }
+  if (order.status === 3 || order.status === 4) { notice('This offer was recovered on Solana.'); return; }
+  if (Date.now() / 1000 >= order.tokenRefundTime) {
+    const recovered = await recoverMainnetSwap(activeSecrets.solanaSeed, record.orderAddress, record.orderId, 'refund');
+    notice(`Catecoin refunded after the swap deadline: ${recovered.signature}`); return;
+  }
+  const matched = await verifyMatchedMainnetOrder(record.orderAddress);
+  const sign = await loadSigner();
+  const lock = sign.swapLock({ network: 'mainnet', maker_claim_key_hex: record.makerCateClaimKey,
+    taker_refund_key_hex: matched.cateRefundKey, secret_hash_hex: record.secretHash,
+    refund_height: matched.cateRefundHeight });
+  const utxos = await spendableUtxos('mainnet', lock.lock_address);
+  const coin = utxos.utxos.find(item => item.value === '100000000' && item.script_hex.toLowerCase() === lock.lock_script_hex);
+  if (!coin) { notice('The CATE lock is not ten blocks deep yet. Check this offer again shortly.'); return; }
+  if (utxos.height >= matched.cateRefundHeight - 20) throw new Error('Too close to the CATE refund height to claim safely.');
+  const funding = await cateTransaction('mainnet', coin.txid);
+  if (funding.confirmations < 10 || funding.vout?.[0]?.script_hex?.toLowerCase() !== lock.lock_script_hex) {
+    throw new Error('CATE lock has not passed the confirmation check.');
+  }
+  const claim = sign.claimSwap({ network: 'mainnet', maker_secret_hex: activeSecrets.cateKey,
+    taker_refund_key_hex: matched.cateRefundKey, swap_secret_hex: record.swapSecretHex,
+    funding_hex: funding.raw_hex, cate_atoms: 100_000_000, refund_height: matched.cateRefundHeight,
+    tx_expiry_height: utxos.height + 5000 });
+  if (claim.funding_txid.toLowerCase() !== coin.txid.toLowerCase() || claim.lock_address !== lock.lock_address) {
+    throw new Error('Prepared CATE claim does not match the lock.');
+  }
+  if (!confirm('Claim 1 CATE? This reveals the secret, allowing the taker to collect 100 Catecoin.')) return;
+  if (secrets !== activeSecrets) return;
+  const txid = await broadcastCate('mainnet', claim.claim_hex);
+  if (txid.toLowerCase() !== claim.claim_txid) throw new Error('CATE claim transaction ID changed.');
+  notice(`CATE claim submitted: ${txid}`);
+}
+async function continueSwap(record) {
+  if (!secrets || network !== 'mainnet' || !solanaEnabled || !secrets.solanaSeed) {
+    throw new Error('Unlock the Mainnet wallet and enable Solana first.');
+  }
+  const order = await readMainnetOrder(record.orderAddress);
+  if (!order && record.role === 'maker' && Number.isSafeInteger(record.expiry) &&
+      record.expiry > Date.now() / 1000 + 2 * 60 * 60) {
+    if (!confirm('This saved offer is not on Solana yet. Post its 100 Catecoin now?')) return;
+    const posted = await postMainnetSwap(secrets.solanaSeed, record.makerCateClaimKey,
+      record.secretHash, record.orderId, record.expiry, record.tokenRefundTime);
+    notice(`Offer finalized. Share this address: ${posted.orderAddress}`); return;
+  }
+  if (!order) throw new Error('Saved swap order is missing on Solana or its posting window passed.');
+  if (record.role === 'taker') return continueTakerSwap(record, order);
+  if (record.role === 'maker') return continueMakerSwap(record, order);
+  throw new Error('Unknown saved swap role.');
 }
 function updateReceive() {
   if (!addresses) return;
@@ -216,6 +399,7 @@ async function enterWallet(nextSecrets) {
   updateShieldControls();
   updateSendForm(); updateReceive(); updateDetail();
   clearTradeResult();
+  renderSwapRecords();
   idleLock.start();
   view('wallet'); navigate('home');
   if (!shieldAddress) notice('Ironwood engine is unavailable. Transparent funds remain accessible.', true);
@@ -282,7 +466,8 @@ function lockWallet(message = 'Wallet locked.') {
   $('receive-qr').replaceChildren();
   updateBalance('—');
   $('cate-send-form').reset();
-  clearTradeResult();
+  clearTradeResult(); tradeOffer = null;
+  $('trade-taker-actions').hidden = true;
   currentScreen = 'home'; view('locked'); notice(message);
 }
 $('lock').addEventListener('click', () => lockWallet());
@@ -358,39 +543,87 @@ $('shield-confirm').addEventListener('click', event => run(event.currentTarget, 
 $('detail-copy').addEventListener('click', () => run($('detail-copy'), copyAddress));
 $('receive-copy').addEventListener('click', () => run($('receive-copy'), copyAddress));
 $('trade-order-form').addEventListener('submit', event => { event.preventDefault(); run(event.submitter, async () => {
-  if (!secrets || network !== 'devnet') throw new Error('Select Catecash Devnet in Settings for the swap rehearsal.');
+  if (!secrets || network !== 'mainnet' || !solanaEnabled || !secrets.solanaSeed) throw new Error('Enable Solana in the Mainnet wallet first.');
   clearTradeResult();
-  const activeSecrets = secrets;
-  const privateKey = Uint8Array.from(activeSecrets.cateKey.match(/.{2}/g), byte => parseInt(byte, 16));
-  let cateRefundKey;
-  try { cateRefundKey = Array.from(publicKeyFromSecret(privateKey), byte => byte.toString(16).padStart(2, '0')).join(''); }
-  finally { privateKey.fill(0); }
-  const solanaNetwork = $('trade-solana-network').value;
-  const settings = { orderAddress: $('trade-order').value.trim(),
-    programId: solanaNetwork === 'devnet' ? DEVNET_SWAP_PROGRAM : $('trade-program').value.trim(),
-    mint: solanaNetwork === 'devnet' ? DEVNET_CATECOIN_MINT : $('trade-mint').value.trim(),
-    cateNetwork: network, cateRefundKey, solanaNetwork };
-  const order = await verifyAcceptedOrder(settings);
-  if (order.taker !== await solanaAddress(activeSecrets.solanaSeed)) throw new Error('This swap belongs to a different Solana account.');
-  const cateStatus = await gatewayStatus('devnet');
-  if (cateStatus.height >= order.cateRefundHeight) throw new Error('The CATE refund height has already arrived.');
-  if (secrets !== activeSecrets || network !== 'devnet') return;
-  await chrome.storage.local.set({ localTradeConfig: { orderAddress: settings.orderAddress, programId: settings.programId,
-    mint: settings.mint, solanaNetwork } });
-  showTradeOrder({ ...order, cateTipHeight: cateStatus.height });
-  notice(`Accepted order verified against ${solanaNetwork === 'devnet' ? 'Solana Devnet' : 'the local Solana validator'}.`);
+  const orderAddress = $('trade-order').value.trim();
+  const order = await verifyOpenMainnetOrder(orderAddress);
+  if (order.maker === await solanaAddress(secrets.solanaSeed)) throw new Error('You cannot accept your own offer. Use the saved maker record to track it.');
+  const cateStatus = await gatewayStatus('mainnet');
+  tradeOffer = { ...order, cateTipHeight: cateStatus.height };
+  await chrome.storage.local.set({ localTradeConfig: { orderAddress } });
+  showTradeOrder(tradeOffer);
+  $('trade-taker-actions').hidden = false;
+  $('trade-prepare').hidden = swapRecords().some(item => item.orderAddress === orderAddress);
+  notice('Funded Mainnet offer verified. Prepare and save the CATE refund before accepting.');
 }); });
 function updateTradeNetwork() {
-  const local = $('trade-solana-network').value === 'local';
-  $('trade-local-fields').hidden = !local;
-  $('trade-mode').textContent = local ? 'LOCAL TEST' : 'DEVNET TEST';
-  $('trade-check-label').textContent = local ? 'Verify on local validator' : 'Verify on Solana Devnet';
-  $('trade-info-text').textContent = local
-    ? 'Local validator rehearsal with a mock mint. No public swap is live.'
-    : 'Solana Devnet uses mock Catecoin with no cash value. CATE funding remains unavailable until refund recovery is built.';
-  clearTradeResult();
+  $('trade-local-fields').hidden = true;
+  $('trade-mode').textContent = 'MAINNET';
+  $('trade-check-label').textContent = 'Verify funded offer';
+  $('trade-pair-token').textContent = 'Catecoin';
+  $('trade-info-text').textContent = 'Each swap has a funded maker and one taker. The fixed rate is 100 Catecoin for 1 CATE.';
+  clearTradeResult(); tradeOffer = null;
+  $('trade-taker-actions').hidden = true;
 }
 $('trade-solana-network').addEventListener('change', updateTradeNetwork);
+$('trade-direction').addEventListener('change', () => {
+  const maker = $('trade-direction').value === 'make';
+  $('trade-maker-actions').hidden = !maker;
+  $('trade-order-form').hidden = maker;
+  $('trade-result').hidden = true;
+  $('trade-taker-actions').hidden = true;
+  $('trade-pair-token').textContent = maker ? 'CATE' : 'Catecoin';
+  tradeOffer = null;
+});
+$('trade-prepare').addEventListener('click', event => run(event.currentTarget, async () => {
+  if (!tradeOffer || network !== 'mainnet' || !solanaBackupReady) throw new Error('Verify an open offer and back up the Solana wallet first.');
+  const activeSecrets = secrets;
+  const order = await verifyOpenMainnetOrder(tradeOffer.orderAddress);
+  if (order.id !== tradeOffer.id || order.secretHash !== tradeOffer.secretHash) throw new Error('Offer changed. Verify it again.');
+  const coins = await spendableUtxos('mainnet', addresses.cateAddress);
+  const coin = coins.utxos.filter(item => BigInt(item.value) >= 100_010_000n)
+    .sort((a, b) => BigInt(a.value) < BigInt(b.value) ? -1 : 1)[0];
+  if (!coin) throw new Error('A confirmed transparent CATE output of at least 1.0001 CATE is needed.');
+  const refundHeight = coins.height + 864;
+  const sign = await loadSigner();
+  const prepared = sign.prepareSwap({ network: 'mainnet', secret_hex: activeSecrets.cateKey,
+    maker_claim_key_hex: order.makerCateClaimKey, secret_hash_hex: order.secretHash,
+    cate_atoms: 100_000_000, tip_height: coins.height, refund_height: refundHeight,
+    tx_expiry_height: refundHeight + 5000, utxo: coin });
+  if (secrets !== activeSecrets || network !== 'mainnet') return;
+  const record = { role: 'taker', orderId: order.id, orderAddress: order.orderAddress,
+    secretHash: order.secretHash, makerCateClaimKey: order.makerCateClaimKey,
+    cateRefundKey: prepared.taker_refund_key_hex, refundHeight,
+    fundingHex: prepared.funding_hex, fundingTxid: prepared.funding_txid,
+    refundHex: prepared.refund_hex, refundTxid: prepared.refund_txid,
+    lockAddress: prepared.lock_address, lockScriptHex: prepared.lock_script_hex,
+    redeemScriptHex: prepared.redeem_script_hex, fundingHeight: coins.height };
+  if (!await saveSwapRecord(record)) return;
+  $('trade-prepare').hidden = true;
+  $('trade-accept').hidden = false;
+  notice('Encrypted lock and refund backup saved. Check its downloaded file, then accept and fund.');
+}));
+$('trade-accept').addEventListener('click', event => run(event.currentTarget, async () => {
+  const record = swapRecords().find(item => item.role === 'taker' && item.orderAddress === tradeOffer?.orderAddress);
+  if (!record) throw new Error('No saved refund record for this offer.');
+  await acceptAndFundSwap(record);
+}));
+$('trade-post').addEventListener('click', event => run(event.currentTarget, async () => {
+  if (!secrets || network !== 'mainnet' || !solanaEnabled || !solanaBackupReady) throw new Error('Back up and enable the Mainnet Solana wallet first.');
+  const activeSecrets = secrets;
+  const orderId = randomHex(), swapSecretHex = randomHex();
+  const orderAddress = await mainnetOrderAddress(activeSecrets.solanaSeed, orderId);
+  const now = Math.floor(Date.now() / 1000);
+  const record = { role: 'maker', orderId, orderAddress, swapSecretHex,
+    expiry: now + 2 * 60 * 60 + 60, tokenRefundTime: now + 8 * 60 * 60 + 16 * 60,
+    secretHash: await sha256Hex(swapSecretHex), makerCateClaimKey: catePublicKey(activeSecrets.cateKey) };
+  if (!confirm('Offer 100 Catecoin for 1 CATE on Mainnet? The tokens will be held by the swap program until settlement or recovery.')) return;
+  if (secrets !== activeSecrets || !await saveSwapRecord(record)) return;
+  const posted = await postMainnetSwap(secrets.solanaSeed, record.makerCateClaimKey,
+    record.secretHash, orderId, record.expiry, record.tokenRefundTime);
+  $('trade-order').value = posted.orderAddress;
+  notice(`Offer finalized. Share this order address with a counterparty: ${posted.orderAddress}`);
+}));
 $('cate-network').addEventListener('change', event => run(event.currentTarget, async () => {
   const selectedNetwork = $('cate-network').value;
   if (!CATE_NETWORKS[selectedNetwork]) throw new Error('Unknown network.');
@@ -400,6 +633,7 @@ $('cate-network').addEventListener('change', event => run(event.currentTarget, a
   if (!secrets) return;
   network = selectedNetwork; addresses = selectedAddresses;
   clearTradeResult();
+  updateSolanaVisibility();
   try { shieldAddress = await runIronwood('address', { network, shield_seed_hex: secrets.shieldSeed }); }
   catch { shieldAddress = null; }
   $('shield-address').textContent = shieldAddress ?? 'Ironwood engine unavailable';
@@ -508,7 +742,7 @@ $('show-keys').addEventListener('click', event => run(event.currentTarget, async
   for (const [id, field] of [['trade-order', 'orderAddress'], ['trade-program', 'programId'], ['trade-mint', 'mint']]) {
     if (typeof saved.localTradeConfig?.[field] === 'string') $(id).value = saved.localTradeConfig[field];
   }
-  $('trade-solana-network').value = saved.localTradeConfig?.solanaNetwork === 'local' ? 'local' : 'devnet';
+  $('trade-solana-network').value = 'mainnet';
   updateTradeNetwork();
   idleLock.configure(minutes);
   view(vault ? 'locked' : 'setup');

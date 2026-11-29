@@ -4,6 +4,31 @@ import { createGateway, createRpc } from '../gateway.mjs';
 const genesis = '6b9c4d783359202111571c123309b2c0511d1bf9036f74dee4921f04e1f0a9cf';
 const address = 'yPeC241BhV8S3oRB58xPobSFzJXkhYxwhKK';
 
+test('mainnet gateway exposes confirmed public swap transactions and bounded address history', async () => {
+  const mainnetGenesis = '050bf7476db81684aeb38337fc931bd8bc4480fde43fb0a14fef172f85c5c323';
+  const txid = 'ab'.repeat(32), lockAddress = 'CabBKMg1XhmfifCUUaxsSRX62zgbpXwHPaw';
+  const rpc = async method => {
+    if (method === 'getblockchaininfo') return { chain: 'catecash-mainnet', blocks: 300 };
+    if (method === 'getblockhash') return mainnetGenesis;
+    if (method === 'getaddresstxids') return [txid];
+    if (method === 'getrawtransaction') return { txid, confirmations: 3, hex: '00'.repeat(20),
+      vin: [{ txid: 'cd'.repeat(32), vout: 0, scriptSig: { hex: '0101' } }],
+      vout: [{ n: 0, valueZat: 99990000, scriptPubKey: { hex: '76a914' + '11'.repeat(20) + '88ac' } }] };
+    throw new Error('Unexpected RPC method.');
+  };
+  const server = createGateway({ rpc, network: 'mainnet' });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  try {
+    const tx = await (await fetch(base + '/tx/' + txid)).json();
+    assert.equal(tx.confirmations, 3);
+    assert.deepEqual(tx.vin[0], { txid: 'cd'.repeat(32), vout: 0, script_sig_hex: '0101' });
+    const history = await (await fetch(base + '/address-txids/' + lockAddress + '?start=290&end=300')).json();
+    assert.deepEqual(history.txids, [txid]);
+    assert.equal((await fetch(base + '/address-txids/' + lockAddress + '?start=1&end=30000')).status, 400);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
 test('local gateway verifies devnet and passes only public UTXOs and signed bytes', async () => {
   const methods = [];
   const rpc = async (method, params) => {
@@ -27,8 +52,8 @@ test('local gateway verifies devnet and passes only public UTXOs and signed byte
     assert.equal(data.utxos[0].value, '9007199254740993');
     assert.equal(data.utxos[0].coinbase, true);
     assert.equal(data.utxos.length, 1);
-    const rejected = await fetch(base + '/broadcast', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ raw_hex: '00'.repeat(10), chain: 'catecash-devnet', genesis }) });
-    assert.equal(rejected.status, 403);
+    const native = await fetch(base + '/broadcast', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ raw_hex: '00'.repeat(10), chain: 'catecash-devnet', genesis }) });
+    assert.equal(native.status, 200);
     const preflight = await fetch(base + '/broadcast', { method: 'OPTIONS', headers: { origin: 'safari-web-extension://12345678-1234-1234-1234-123456789abc', 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' } });
     assert.equal(preflight.status, 200);
     assert.equal(preflight.headers.get('access-control-allow-origin'), 'safari-web-extension://12345678-1234-1234-1234-123456789abc');

@@ -68,6 +68,30 @@ export async function shieldCheckpoint(network) {
 export async function gatewayStatus(network) {
   return assertNetwork(await readJson(gatewayUrl(network) + '/status'), network);
 }
+export async function cateTransaction(network, txid) {
+  if (!/^[0-9a-fA-F]{64}$/.test(txid)) throw new Error('Invalid Catecash transaction ID.');
+  const result = assertNetwork(await readJson(gatewayUrl(network) + '/tx/' + txid), network);
+  if (result.txid !== txid.toLowerCase() || !Number.isSafeInteger(result.confirmations) ||
+      !Array.isArray(result.vin) || !Array.isArray(result.vout) ||
+      typeof result.raw_hex !== 'string' || !/^[0-9a-fA-F]+$/.test(result.raw_hex)) {
+    throw new Error('Gateway returned an invalid transaction.');
+  }
+  return result;
+}
+export async function cateAddressTxids(network, address, start, end) {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{20,100}$/.test(address) ||
+      !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+      start < 1 || end < start || end - start > 10_000) throw new Error('Invalid swap address or scan range.');
+  const url = gatewayUrl(network) + '/address-txids/' + encodeURIComponent(address) +
+    '?start=' + start + '&end=' + end;
+  const result = assertNetwork(await readJson(url), network);
+  if (result.address !== address || result.start !== start || result.end !== end ||
+      !Array.isArray(result.txids) || result.txids.length > 100 ||
+      result.txids.some(txid => !/^[0-9a-fA-F]{64}$/.test(txid))) {
+    throw new Error('Gateway returned an invalid swap transaction index.');
+  }
+  return result;
+}
 export async function shieldBlock(network, height) {
   if (!Number.isSafeInteger(height) || height < 1) throw new Error('Invalid scan height.');
   const data = assertNetwork(await readJson(gatewayUrl(network) + '/shield-block/' + height), network);

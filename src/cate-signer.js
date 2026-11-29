@@ -6,7 +6,8 @@ export async function createSigner(bytes) {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const { memory, alloc, dealloc, sign_json: signJson, shield_json: shieldJson,
     shield_address_json: shieldAddressJson, scan_ironwood_json: scanIronwoodJson,
-    shielded_send_json: shieldedSendJson } = instance.exports;
+    shielded_send_json: shieldedSendJson, swap_prepare_json: swapPrepareJson,
+    swap_claim_json: swapClaimJson, swap_lock_json: swapLockJson } = instance.exports;
   const invoke = (operation, request, needsEntropy, expectsTransaction, maxResult = 500_000) => {
     if (!['devnet', 'testnet', 'mainnet'].includes(request?.network)) throw new Error('Unknown Catecash network.');
     const input = encoder.encode(JSON.stringify({
@@ -42,6 +43,9 @@ export async function createSigner(bytes) {
   sign.shieldAddress = request => invoke(shieldAddressJson, request, false, false).address;
   sign.scanIronwood = request => invoke(scanIronwoodJson, request, false, false, 16_000_000);
   sign.shieldedSend = request => invoke(shieldedSendJson, request, true, true);
+  sign.prepareSwap = request => invoke(swapPrepareJson, request, true, false);
+  sign.claimSwap = request => invoke(swapClaimJson, request, false, false);
+  sign.swapLock = request => invoke(swapLockJson, request, false, false);
   return sign;
 }
 

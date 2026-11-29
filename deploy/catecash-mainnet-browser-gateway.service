@@ -3,6 +3,7 @@ Description=Catecash mainnet browser wallet gateway container
 After=network-online.target catecash-mainnet-candidate.service
 Wants=network-online.target
 Requires=catecash-mainnet-candidate.service
+PartOf=catecash-mainnet-candidate.service
 
 [Service]
 Type=simple
@@ -12,4 +13,4 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target catecash-mainnet-candidate.service

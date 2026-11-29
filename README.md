@@ -1,5 +1,7 @@
 # Catecash Chrome Wallet (alpha)
 
+[Get started with Codex](CODEX.md): installation, credentials, launch, and monitoring.
+
 For repository SSH setup, push checks, and required post-push reporting, see [GitHub push requirements](docs/GITHUB-PUSH.md).
 
 Manifest V3 Chrome extension with a transparent Catecash account and an independent Ironwood shielded account. It can receive and send CATE on devnet, testnet, and the current mainnet candidate. Transactions and Ironwood proofs are built locally in a Web Worker, then signed bytes are broadcast through the selected network gateway.
@@ -38,6 +40,8 @@ Clicking the toolbar icon opens the wallet in Chrome's side panel by default. In
 
 An Ironwood send currently uses one confirmed note; amounts that require combining multiple notes need a later update. Shielding also moves one mature reward per transaction. The wallet can rebuild its encrypted scan cache from the chain checkpoint in its backup. CateScan reports only transparent activity; shielded balance appears after block scanning. Mainnet Catecash network and address parameters are still candidate values. This is an alpha build, not a production audited wallet. Synthetic proof tests pass, but a live mainnet shield or send has not been exercised as part of this change.
 
+The Mainnet Trade screen has maker and taker flows with encrypted swap records and signed CATE refund recovery. The gateway transaction lookup routes and the Chrome UI flow have not passed a live wallet swap. Catecoin remains disabled for new Mainnet orders. The mobile wallet still needs its CATE HTLC signer and both swap flows before the wallet launch.
+
 ## Catecash gateways
 
 The extension uses `http://127.0.0.1:34777` for devnet, `https://plugin-wallet-test.catecash.com` for testnet, and `https://wallet.catecash.com` for mainnet. The hosted HTTP gateways are separate from the Zaino gRPC services. The extension verifies chain and genesis on every response. The CATE private key stays in the extension; only signed transaction bytes are broadcast.
@@ -48,7 +52,7 @@ For local devnet development, run Zebra JSON-RPC on loopback and start the gatew
 CATE_GATEWAY_NETWORK=devnet CATE_RPC_URL=http://127.0.0.1:34342/ CATE_RPC_COOKIE_FILE=/path/to/devnet/.cookie npm run gateway
 ```
 
-The hosted service runs on the testnet explorer VM using the existing restricted RPC tunnel; see `deploy/`. The gateway listens only on loopback and Caddy publishes `/status`, `/utxos/*`, `/shield-checkpoint`, `/shield-setup/*`, `/shield-block/*`, and `/broadcast`. Read routes return only public chain data. It accepts broadcasts only from `chrome-extension://`, `moz-extension://`, or `safari-web-extension://` origins, has no CORS allowance for web pages, and exposes no general RPC method. An Origin header is a browser boundary, not client authentication, so this endpoint must never receive private keys or unsigned transaction requests.
+The hosted service runs on the testnet explorer VM using the existing restricted RPC tunnel; see `deploy/`. The gateway listens only on loopback and Caddy publishes `/status`, `/utxos/*`, `/shield-checkpoint`, `/shield-setup/*`, `/shield-block/*`, and `/broadcast`. Read routes return only public chain data. It accepts signed transaction broadcasts from extension origins and native wallets without an Origin header, has no CORS allowance for web pages, and exposes no general RPC method. An Origin header is a browser boundary, not client authentication, so this endpoint must never receive private keys or unsigned transaction requests.
 
 The mainnet gateway uses the same routes, runs as a Podman container via `deploy/catecash-mainnet-browser-gateway.service`, and mounts the node's RPC cookie read-only. Its Caddy configuration is in `../../utilities/mainnet-wallet-Caddyfile`.
 

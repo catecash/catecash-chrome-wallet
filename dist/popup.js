@@ -1465,7 +1465,10 @@
       shield_json: shieldJson,
       shield_address_json: shieldAddressJson,
       scan_ironwood_json: scanIronwoodJson,
-      shielded_send_json: shieldedSendJson
+      shielded_send_json: shieldedSendJson,
+      swap_prepare_json: swapPrepareJson,
+      swap_claim_json: swapClaimJson,
+      swap_lock_json: swapLockJson
     } = instance.exports;
     const invoke = (operation, request, needsEntropy, expectsTransaction, maxResult = 5e5) => {
       if (!["devnet", "testnet", "mainnet"].includes(request?.network)) throw new Error("Unknown Catecash network.");
@@ -1502,6 +1505,9 @@
     sign.shieldAddress = (request) => invoke(shieldAddressJson, request, false, false).address;
     sign.scanIronwood = (request) => invoke(scanIronwoodJson, request, false, false, 16e6);
     sign.shieldedSend = (request) => invoke(shieldedSendJson, request, true, true);
+    sign.prepareSwap = (request) => invoke(swapPrepareJson, request, true, false);
+    sign.claimSwap = (request) => invoke(swapClaimJson, request, false, false);
+    sign.swapLock = (request) => invoke(swapLockJson, request, false, false);
     return sign;
   }
   async function loadSigner() {
@@ -1579,6 +1585,23 @@
   }
   async function gatewayStatus(network2) {
     return assertNetwork(await readJson(gatewayUrl(network2) + "/status"), network2);
+  }
+  async function cateTransaction(network2, txid) {
+    if (!/^[0-9a-fA-F]{64}$/.test(txid)) throw new Error("Invalid Catecash transaction ID.");
+    const result = assertNetwork(await readJson(gatewayUrl(network2) + "/tx/" + txid), network2);
+    if (result.txid !== txid.toLowerCase() || !Number.isSafeInteger(result.confirmations) || !Array.isArray(result.vin) || !Array.isArray(result.vout) || typeof result.raw_hex !== "string" || !/^[0-9a-fA-F]+$/.test(result.raw_hex)) {
+      throw new Error("Gateway returned an invalid transaction.");
+    }
+    return result;
+  }
+  async function cateAddressTxids(network2, address2, start, end) {
+    if (!/^[1-9A-HJ-NP-Za-km-z]{20,100}$/.test(address2) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end - start > 1e4) throw new Error("Invalid swap address or scan range.");
+    const url = gatewayUrl(network2) + "/address-txids/" + encodeURIComponent(address2) + "?start=" + start + "&end=" + end;
+    const result = assertNetwork(await readJson(url), network2);
+    if (result.address !== address2 || result.start !== start || result.end !== end || !Array.isArray(result.txids) || result.txids.length > 100 || result.txids.some((txid) => !/^[0-9a-fA-F]{64}$/.test(txid))) {
+      throw new Error("Gateway returned an invalid swap transaction index.");
+    }
+    return result;
   }
   async function shieldBlock(network2, height) {
     if (!Number.isSafeInteger(height) || height < 1) throw new Error("Invalid scan height.");
@@ -3389,180 +3412,6 @@
   };
   var stringToBytes = qrcode.stringToBytes;
 
-  // src/solana-order.js
-  var LOCAL_SOLANA_RPC = "http://127.0.0.1:8899";
-  var DEVNET_SOLANA_RPC = "https://api.devnet.solana.com";
-  var DEVNET_SOLANA_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
-  var DEVNET_SWAP_PROGRAM = "Ezb8BCcJm2daque4ZvJbfqzKeFT8V4br7YYSRooToG4k";
-  var DEVNET_CATECOIN_MINT = "2HRmb6QN45SNNG3uxfqSSZS9cHQNu9iLyUUvTMpazm3t";
-  var TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-  var ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-  var ORDER_BYTES = 360;
-  function base582(bytes) {
-    let value = 0n;
-    for (const byte of bytes) value = value << 8n | BigInt(byte);
-    let result = "";
-    while (value) {
-      result = ALPHABET[Number(value % 58n)] + result;
-      value /= 58n;
-    }
-    for (const byte of bytes) {
-      if (byte !== 0) break;
-      result = "1" + result;
-    }
-    return result;
-  }
-  function decodeBase58(value) {
-    if (typeof value !== "string" || !value || value.length > 64) throw new Error("Invalid Solana address.");
-    let number = 0n;
-    for (const character of value) {
-      const digit = ALPHABET.indexOf(character);
-      if (digit < 0) throw new Error("Invalid Solana address.");
-      number = number * 58n + BigInt(digit);
-    }
-    const bytes = [];
-    while (number) {
-      bytes.unshift(Number(number & 255n));
-      number >>= 8n;
-    }
-    for (const character of value) {
-      if (character !== "1") break;
-      bytes.unshift(0);
-    }
-    if (bytes.length !== 32 || base582(bytes) !== value) throw new Error("Solana address must be 32 bytes.");
-    return Uint8Array.from(bytes);
-  }
-  var hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  var equal = (a, b) => a.length === b.length && a.every((byte, index) => byte === b[index]);
-  var empty = (bytes) => bytes.every((byte) => byte === 0);
-  function accountBytes(account, owner, length, exact = true) {
-    if (!account || account.owner !== owner || account.data?.[1] !== "base64") throw new Error("Solana account owner or encoding does not match.");
-    const binary = atob(account.data[0]);
-    if (exact ? binary.length !== length : binary.length < length) throw new Error("Solana account has the wrong data size.");
-    return Uint8Array.from(binary, (character) => character.charCodeAt(0));
-  }
-  function decodeOrder(bytes) {
-    if (!(bytes instanceof Uint8Array) || bytes.length !== ORDER_BYTES) throw new Error("Invalid order account size.");
-    const view2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let offset = 0;
-    const take = (length) => {
-      const part = bytes.slice(offset, offset + length);
-      offset += length;
-      return part;
-    };
-    const version = bytes[offset++], status = bytes[offset++];
-    const id = take(32), maker = take(32), mint = take(32), vault2 = take(32), cateGenesis = take(32);
-    const cateAtoms2 = view2.getBigUint64(offset, true);
-    offset += 8;
-    const tokenAtoms = view2.getBigUint64(offset, true);
-    offset += 8;
-    const makerCateClaimKey = take(33), secretHash = take(32);
-    const expiry = Number(view2.getBigInt64(offset, true));
-    offset += 8;
-    const tokenRefundTime = Number(view2.getBigInt64(offset, true));
-    offset += 8;
-    const taker = take(32), takerTokenAccount = take(32), cateRefundKey = take(33);
-    const cateRefundHeight = view2.getUint32(offset, true);
-    if (version !== 1 || status > 4 || cateAtoms2 === 0n || tokenAtoms === 0n || empty(id) || empty(secretHash) || ![2, 3].includes(makerCateClaimKey[0]) || ![2, 3].includes(cateRefundKey[0])) throw new Error("Order fields are invalid.");
-    return {
-      status,
-      id: hex(id),
-      maker: base582(maker),
-      mint: base582(mint),
-      vault: base582(vault2),
-      cateGenesis: hex(cateGenesis),
-      cateAtoms: cateAtoms2.toString(),
-      tokenAtoms: tokenAtoms.toString(),
-      makerCateClaimKey: hex(makerCateClaimKey),
-      secretHash: hex(secretHash),
-      expiry,
-      tokenRefundTime,
-      taker: base582(taker),
-      takerTokenAccount: base582(takerTokenAccount),
-      cateRefundKey: hex(cateRefundKey),
-      cateRefundHeight
-    };
-  }
-  async function rpc(method, params, fetchImpl, endpoint) {
-    let response;
-    try {
-      response = await fetchImpl(endpoint, {
-        method: "POST",
-        cache: "no-store",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
-      });
-    } catch {
-      throw new Error("Solana RPC is unavailable.");
-    }
-    if (!response.ok) throw new Error(`Local Solana RPC returned HTTP ${response.status}.`);
-    const body = await response.json();
-    if (body.error || body.result == null) throw new Error(`Solana RPC rejected ${method}.`);
-    return body.result;
-  }
-  function tokenAccount(account, mint, holder = null) {
-    const bytes = accountBytes(account, TOKEN_2022_PROGRAM, 165, false);
-    if (!equal(bytes.slice(0, 32), decodeBase58(mint)) || holder && !equal(bytes.slice(32, 64), decodeBase58(holder)) || bytes[108] !== 1) {
-      throw new Error("Escrow or recipient token account does not match the order.");
-    }
-    return new DataView(bytes.buffer).getBigUint64(64, true);
-  }
-  async function verifyAcceptedOrder({ orderAddress, programId, mint, cateNetwork, cateRefundKey, solanaNetwork = "devnet" }, fetchImpl = fetch) {
-    if (cateNetwork !== "devnet") throw new Error("Swap rehearsal requires Catecash devnet.");
-    if (!["devnet", "local"].includes(solanaNetwork)) throw new Error("Unknown Solana network.");
-    const isDevnet = solanaNetwork === "devnet";
-    const endpoint = isDevnet ? DEVNET_SOLANA_RPC : LOCAL_SOLANA_RPC;
-    if (isDevnet && (programId !== DEVNET_SWAP_PROGRAM || mint !== DEVNET_CATECOIN_MINT)) {
-      throw new Error("Solana Devnet program or mock Catecoin mint does not match the pinned deployment.");
-    }
-    for (const address2 of [orderAddress, programId, mint]) decodeBase58(address2);
-    if (!/^(02|03)[0-9a-f]{64}$/i.test(cateRefundKey)) throw new Error("Invalid CATE refund key.");
-    const genesis = await rpc("getGenesisHash", [], fetchImpl, endpoint);
-    decodeBase58(genesis);
-    if (isDevnet && genesis !== DEVNET_SOLANA_GENESIS) throw new Error("Solana RPC is not on the pinned Devnet cluster.");
-    const first = await rpc("getAccountInfo", [orderAddress, { encoding: "base64", commitment: "finalized" }], fetchImpl, endpoint);
-    const order = decodeOrder(accountBytes(first.value, programId, ORDER_BYTES));
-    if (order.status !== 1) throw new Error("Order is not accepted on Solana.");
-    if (order.cateAtoms !== order.tokenAtoms) throw new Error("Swap is not at the fixed 100 Catecoin per 1 Catecash rate.");
-    if (order.mint !== mint || order.cateGenesis !== CATE_NETWORKS[cateNetwork].genesis) throw new Error("Order mint or Catecash network does not match.");
-    if (order.cateRefundKey !== cateRefundKey.toLowerCase()) throw new Error("Order refund key does not belong to this CATE wallet.");
-    if (order.cateRefundHeight === 0 || order.tokenRefundTime <= order.expiry || order.expiry <= Date.now() / 1e3) {
-      throw new Error("Order deadline is invalid or expired.");
-    }
-    const accounts = await rpc("getMultipleAccounts", [
-      [orderAddress, order.vault, order.takerTokenAccount, mint],
-      { encoding: "base64", commitment: "finalized", minContextSlot: first.context.slot }
-    ], fetchImpl, endpoint);
-    if (!equal(accountBytes(accounts.value[0], programId, ORDER_BYTES), accountBytes(first.value, programId, ORDER_BYTES))) {
-      throw new Error("Order changed while it was being verified.");
-    }
-    if (tokenAccount(accounts.value[1], mint) < BigInt(order.tokenAtoms)) {
-      throw new Error("Token escrow is underfunded.");
-    }
-    tokenAccount(accounts.value[2], mint, order.taker);
-    const mintBytes = accountBytes(accounts.value[3], TOKEN_2022_PROGRAM, 166, false);
-    if (mintBytes[165] !== 1 || mintBytes.slice(82, 165).some((byte) => byte !== 0)) throw new Error("Unsupported Token-2022 mint layout.");
-    let extensionOffset = 166;
-    while (extensionOffset < mintBytes.length) {
-      if (extensionOffset + 4 > mintBytes.length) throw new Error("Malformed Token-2022 mint extension.");
-      const kind = mintBytes[extensionOffset] | mintBytes[extensionOffset + 1] << 8;
-      const size = mintBytes[extensionOffset + 2] | mintBytes[extensionOffset + 3] << 8;
-      extensionOffset += 4;
-      if (kind === 0 && size === 0 && mintBytes.slice(extensionOffset).every((byte) => byte === 0)) break;
-      if (![18, 19].includes(kind) || extensionOffset + size > mintBytes.length) throw new Error("Unsupported Token-2022 mint extension.");
-      extensionOffset += size;
-    }
-    if (mintBytes[44] !== 6 || mintBytes[45] !== 1) throw new Error("Token mint must be initialized with 6 decimals.");
-    return {
-      ...order,
-      orderAddress,
-      programId,
-      slot: accounts.context.slot,
-      tokenLabel: isDevnet ? "DEVNET MOCK Catecoin" : "mock token",
-      solanaNetwork
-    };
-  }
-
   // node_modules/@solana/errors/dist/index.browser.mjs
   var SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED = 1;
   var SOLANA_ERROR__INVALID_NONCE = 2;
@@ -5175,14 +5024,14 @@
       space: rpcAccount.space
     });
   }
-  async function fetchEncodedAccount(rpc3, address2, config = {}) {
+  async function fetchEncodedAccount(rpc4, address2, config = {}) {
     const { abortSignal, ...rpcConfig } = config;
-    const response = await rpc3.getAccountInfo(address2, { ...rpcConfig, encoding: "base64" }).send({ abortSignal });
+    const response = await rpc4.getAccountInfo(address2, { ...rpcConfig, encoding: "base64" }).send({ abortSignal });
     return parseBase64RpcAccount(address2, response.value);
   }
-  async function fetchEncodedAccounts(rpc3, addresses2, config = {}) {
+  async function fetchEncodedAccounts(rpc4, addresses2, config = {}) {
     const { abortSignal, ...rpcConfig } = config;
-    const response = await rpc3.getMultipleAccounts(addresses2, { ...rpcConfig, encoding: "base64" }).send({ abortSignal });
+    const response = await rpc4.getMultipleAccounts(addresses2, { ...rpcConfig, encoding: "base64" }).send({ abortSignal });
     return response.value.map((account, index) => parseBase64RpcAccount(addresses2[index], account));
   }
   function assertAccountExists(account) {
@@ -6298,6 +6147,23 @@
   // node_modules/@solana/rpc-types/dist/index.browser.mjs
   function isBlockhash(putativeBlockhash) {
     return isAddress(putativeBlockhash);
+  }
+  function assertIsBlockhash(putativeBlockhash) {
+    try {
+      assertIsAddress(putativeBlockhash);
+    } catch (error) {
+      if (isSolanaError(error, SOLANA_ERROR__ADDRESSES__STRING_LENGTH_OUT_OF_RANGE)) {
+        throw new SolanaError(SOLANA_ERROR__BLOCKHASH_STRING_LENGTH_OUT_OF_RANGE, error.context);
+      }
+      if (isSolanaError(error, SOLANA_ERROR__ADDRESSES__INVALID_BYTE_LENGTH)) {
+        throw new SolanaError(SOLANA_ERROR__INVALID_BLOCKHASH_BYTE_LENGTH, error.context);
+      }
+      throw error;
+    }
+  }
+  function blockhash(putativeBlockhash) {
+    assertIsBlockhash(putativeBlockhash);
+    return putativeBlockhash;
   }
   function getCommitmentScore(commitment) {
     switch (commitment) {
@@ -10958,7 +10824,7 @@ ${lastLines.map((line) => `  > ${line}
   // node_modules/@solana/transaction-confirmation/dist/index.browser.mjs
   var o7 = globalThis.AbortController;
   function createBlockHeightExceedencePromiseFactory({
-    rpc: rpc3,
+    rpc: rpc4,
     rpcSubscriptions
   }) {
     return async function getBlockHeightExceedencePromise({
@@ -10973,7 +10839,7 @@ ${lastLines.map((line) => `  > ${line}
       };
       callerAbortSignal.addEventListener("abort", handleAbort, { signal: abortController.signal });
       async function getBlockHeightAndDifferenceBetweenSlotHeightAndBlockHeight() {
-        const { absoluteSlot, blockHeight } = await rpc3.getEpochInfo({ commitment }).send({ abortSignal: abortController.signal });
+        const { absoluteSlot, blockHeight } = await rpc4.getEpochInfo({ commitment }).send({ abortSignal: abortController.signal });
         return {
           blockHeight,
           differenceBetweenSlotHeightAndBlockHeight: absoluteSlot - blockHeight
@@ -11018,7 +10884,7 @@ ${lastLines.map((line) => `  > ${line}
   4 + // state(u32)
   32;
   function createRecentSignatureConfirmationPromiseFactory({
-    rpc: rpc3,
+    rpc: rpc4,
     rpcSubscriptions
   }) {
     return async function getRecentSignatureConfirmationPromise({
@@ -11042,7 +10908,7 @@ ${lastLines.map((line) => `  > ${line}
         }
       })();
       const signatureStatusLookupPromise = (async () => {
-        const { value: signatureStatusResults } = await rpc3.getSignatureStatuses([signature]).send({ abortSignal: abortController.signal });
+        const { value: signatureStatusResults } = await rpc4.getSignatureStatuses([signature]).send({ abortSignal: abortController.signal });
         const signatureStatus = signatureStatusResults[0];
         if (signatureStatus?.err) {
           throw getSolanaErrorFromTransactionError(signatureStatus.err);
@@ -11118,7 +10984,7 @@ ${lastLines.map((line) => `  > ${line}
   var MAX_COMPUTE_UNIT_LIMIT2 = 14e5;
   var MAX_LOADED_ACCOUNTS_DATA_SIZE_LIMIT = 64 * 1024 * 1024;
   function estimateResourceLimitsFactory({
-    rpc: rpc3
+    rpc: rpc4
   }) {
     return async function estimateResourceLimits(transactionMessage, config) {
       const { abortSignal, ...simulateConfig } = config ?? {};
@@ -11132,7 +10998,7 @@ ${lastLines.map((line) => `  > ${line}
       );
       const wireTransactionBytes = getBase64EncodedWireTransaction(transaction);
       try {
-        const response = await rpc3.simulateTransaction(wireTransactionBytes, {
+        const response = await rpc4.simulateTransaction(wireTransactionBytes, {
           ...simulateConfig,
           encoding: "base64",
           replaceRecentBlockhash,
@@ -11227,12 +11093,12 @@ ${lastLines.map((line) => `  > ${line}
   async function sendTransaction_INTERNAL_ONLY_DO_NOT_EXPORT({
     abortSignal,
     commitment,
-    rpc: rpc3,
+    rpc: rpc4,
     transaction,
     ...sendTransactionConfig
   }) {
     const base64EncodedWireTransaction = getBase64EncodedWireTransaction(transaction);
-    return await rpc3.sendTransaction(base64EncodedWireTransaction, {
+    return await rpc4.sendTransaction(base64EncodedWireTransaction, {
       ...getSendTransactionConfigWithAdjustedPreflightCommitment(commitment, sendTransactionConfig),
       encoding: "base64"
     }).send({ abortSignal });
@@ -11241,7 +11107,7 @@ ${lastLines.map((line) => `  > ${line}
     abortSignal,
     commitment,
     confirmRecentTransaction,
-    rpc: rpc3,
+    rpc: rpc4,
     transaction,
     ...sendTransactionConfig
   }) {
@@ -11249,7 +11115,7 @@ ${lastLines.map((line) => `  > ${line}
       ...sendTransactionConfig,
       abortSignal,
       commitment,
-      rpc: rpc3,
+      rpc: rpc4,
       transaction
     });
     await confirmRecentTransaction({
@@ -11260,15 +11126,15 @@ ${lastLines.map((line) => `  > ${line}
     return transactionSignature;
   }
   function sendAndConfirmTransactionFactory({
-    rpc: rpc3,
+    rpc: rpc4,
     rpcSubscriptions
   }) {
     const getBlockHeightExceedencePromise = createBlockHeightExceedencePromiseFactory({
-      rpc: rpc3,
+      rpc: rpc4,
       rpcSubscriptions
     });
     const getRecentSignatureConfirmationPromise = createRecentSignatureConfirmationPromiseFactory({
-      rpc: rpc3,
+      rpc: rpc4,
       rpcSubscriptions
     });
     async function confirmRecentTransaction(config) {
@@ -11282,9 +11148,317 @@ ${lastLines.map((line) => `  > ${line}
       await sendAndConfirmTransactionWithBlockhashLifetime_INTERNAL_ONLY_DO_NOT_EXPORT({
         ...config,
         confirmRecentTransaction,
-        rpc: rpc3,
+        rpc: rpc4,
         transaction
       });
+    };
+  }
+
+  // src/solana-order.js
+  var LOCAL_SOLANA_RPC = "http://127.0.0.1:8899";
+  var DEVNET_SOLANA_RPC = "https://api.devnet.solana.com";
+  var DEVNET_SOLANA_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+  var DEVNET_SWAP_PROGRAM = "Ezb8BCcJm2daque4ZvJbfqzKeFT8V4br7YYSRooToG4k";
+  var DEVNET_CATECOIN_MINT = "2HRmb6QN45SNNG3uxfqSSZS9cHQNu9iLyUUvTMpazm3t";
+  var MAINNET_SOLANA_RPC = "https://api.mainnet-beta.solana.com";
+  var MAINNET_SOLANA_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+  var MAINNET_SWAP_PROGRAM = "6AgT9VcmLgLESMxqAGXyt82U8FMf68YmgBLSf5azsbZH";
+  var MAINNET_CATECOIN_MINT = "4kShvfhLCUbNHbiG1PoYyi5e318jrUBtj3HSxqtRpump";
+  var TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+  var UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
+  var MAINNET_PROGRAM_HASH = "15c7744ca6cdd2ebb88148109d98aa7d7af4ec327f911a4b216fcd1e2b9e8479";
+  var MAINNET_UPGRADE_AUTHORITY = "2UxeCco8B2DxhQDYEG3EG3b38MVZ4RYZNv4HMSjr2oEA";
+  var ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  var ORDER_BYTES = 360;
+  function base582(bytes) {
+    let value = 0n;
+    for (const byte of bytes) value = value << 8n | BigInt(byte);
+    let result = "";
+    while (value) {
+      result = ALPHABET[Number(value % 58n)] + result;
+      value /= 58n;
+    }
+    for (const byte of bytes) {
+      if (byte !== 0) break;
+      result = "1" + result;
+    }
+    return result;
+  }
+  function decodeBase58(value) {
+    if (typeof value !== "string" || !value || value.length > 64) throw new Error("Invalid Solana address.");
+    let number = 0n;
+    for (const character of value) {
+      const digit = ALPHABET.indexOf(character);
+      if (digit < 0) throw new Error("Invalid Solana address.");
+      number = number * 58n + BigInt(digit);
+    }
+    const bytes = [];
+    while (number) {
+      bytes.unshift(Number(number & 255n));
+      number >>= 8n;
+    }
+    for (const character of value) {
+      if (character !== "1") break;
+      bytes.unshift(0);
+    }
+    if (bytes.length !== 32 || base582(bytes) !== value) throw new Error("Solana address must be 32 bytes.");
+    return Uint8Array.from(bytes);
+  }
+  var hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  var equal = (a, b) => a.length === b.length && a.every((byte, index) => byte === b[index]);
+  var empty = (bytes) => bytes.every((byte) => byte === 0);
+  function accountBytes(account, owner, length, exact = true) {
+    if (!account || account.owner !== owner || account.data?.[1] !== "base64") throw new Error("Solana account owner or encoding does not match.");
+    const binary = atob(account.data[0]);
+    if (exact ? binary.length !== length : binary.length < length) throw new Error("Solana account has the wrong data size.");
+    return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  }
+  function decodeOrder(bytes) {
+    if (!(bytes instanceof Uint8Array) || bytes.length !== ORDER_BYTES) throw new Error("Invalid order account size.");
+    const view2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 0;
+    const take = (length) => {
+      const part = bytes.slice(offset, offset + length);
+      offset += length;
+      return part;
+    };
+    const version = bytes[offset++], status = bytes[offset++];
+    const id = take(32), maker = take(32), mint = take(32), vault2 = take(32), cateGenesis = take(32);
+    const cateAtoms2 = view2.getBigUint64(offset, true);
+    offset += 8;
+    const tokenAtoms = view2.getBigUint64(offset, true);
+    offset += 8;
+    const makerCateClaimKey = take(33), secretHash = take(32);
+    const expiry = Number(view2.getBigInt64(offset, true));
+    offset += 8;
+    const tokenRefundTime = Number(view2.getBigInt64(offset, true));
+    offset += 8;
+    const taker = take(32), takerTokenAccount = take(32), cateRefundKey = take(33);
+    const cateRefundHeight = view2.getUint32(offset, true);
+    if (version !== 1 || status > 4 || cateAtoms2 === 0n || tokenAtoms === 0n || empty(id) || empty(secretHash) || ![2, 3].includes(makerCateClaimKey[0]) || status !== 0 && ![2, 3].includes(cateRefundKey[0])) throw new Error("Order fields are invalid.");
+    return {
+      status,
+      id: hex(id),
+      maker: base582(maker),
+      mint: base582(mint),
+      vault: base582(vault2),
+      cateGenesis: hex(cateGenesis),
+      cateAtoms: cateAtoms2.toString(),
+      tokenAtoms: tokenAtoms.toString(),
+      makerCateClaimKey: hex(makerCateClaimKey),
+      secretHash: hex(secretHash),
+      expiry,
+      tokenRefundTime,
+      taker: base582(taker),
+      takerTokenAccount: base582(takerTokenAccount),
+      cateRefundKey: hex(cateRefundKey),
+      cateRefundHeight
+    };
+  }
+  async function rpc(method, params, fetchImpl, endpoint) {
+    let response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method: "POST",
+        cache: "no-store",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+      });
+    } catch {
+      throw new Error("Solana RPC is unavailable.");
+    }
+    if (!response.ok) throw new Error(`Local Solana RPC returned HTTP ${response.status}.`);
+    const body = await response.json();
+    if (body.error || body.result == null) throw new Error(`Solana RPC rejected ${method}.`);
+    return body.result;
+  }
+  function tokenAccount(account, mint, holder = null) {
+    const bytes = accountBytes(account, TOKEN_2022_PROGRAM, 165, false);
+    if (!equal(bytes.slice(0, 32), decodeBase58(mint)) || holder && !equal(bytes.slice(32, 64), decodeBase58(holder)) || bytes[108] !== 1) {
+      throw new Error("Escrow or recipient token account does not match the order.");
+    }
+    return new DataView(bytes.buffer).getBigUint64(64, true);
+  }
+  async function mainnetAddresses(order, orderAddress) {
+    const programAddress = address(MAINNET_SWAP_PROGRAM);
+    const [derivedOrder] = await getProgramDerivedAddress({
+      programAddress,
+      seeds: ["order", decodeBase58(order.maker), Uint8Array.from(order.id.match(/../g), (pair) => parseInt(pair, 16))]
+    });
+    const [vault2] = await getProgramDerivedAddress({ programAddress, seeds: ["vault", decodeBase58(orderAddress)] });
+    const [authority] = await getProgramDerivedAddress({ programAddress, seeds: ["authority", decodeBase58(orderAddress)] });
+    const [asset] = await getProgramDerivedAddress({ programAddress, seeds: ["asset", decodeBase58(MAINNET_CATECOIN_MINT)] });
+    if (derivedOrder !== orderAddress || vault2 !== order.vault) throw new Error("Order or vault address does not match the Mainnet program.");
+    return { vault: vault2, authority, asset };
+  }
+  async function verifyMainnetProgram(fetchImpl = fetch) {
+    const programInfo = await rpc(
+      "getAccountInfo",
+      [MAINNET_SWAP_PROGRAM, { encoding: "base64", commitment: "finalized" }],
+      fetchImpl,
+      MAINNET_SOLANA_RPC
+    );
+    const program = accountBytes(programInfo.value, UPGRADEABLE_LOADER, 36);
+    if (new DataView(program.buffer).getUint32(0, true) !== 2) throw new Error("Mainnet program loader changed.");
+    const dataAddress = base582(program.slice(4, 36));
+    const dataInfo = await rpc(
+      "getAccountInfo",
+      [dataAddress, { encoding: "base64", commitment: "finalized", minContextSlot: programInfo.context.slot }],
+      fetchImpl,
+      MAINNET_SOLANA_RPC
+    );
+    const data = accountBytes(dataInfo.value, UPGRADEABLE_LOADER, 45, false);
+    const view2 = new DataView(data.buffer);
+    if (view2.getUint32(0, true) !== 3 || data[12] !== 1 || base582(data.slice(13, 45)) !== MAINNET_UPGRADE_AUTHORITY) {
+      throw new Error("Mainnet program authority changed.");
+    }
+    const digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", data.slice(45))));
+    if (digest !== MAINNET_PROGRAM_HASH) throw new Error("Mainnet swap program bytes changed.");
+  }
+  async function verifyOpenMainnetOrder(orderAddress, fetchImpl = fetch) {
+    decodeBase58(orderAddress);
+    if (await rpc("getGenesisHash", [], fetchImpl, MAINNET_SOLANA_RPC) !== MAINNET_SOLANA_GENESIS) {
+      throw new Error("Solana RPC is not on the pinned Mainnet cluster.");
+    }
+    await verifyMainnetProgram(fetchImpl);
+    const first = await rpc(
+      "getAccountInfo",
+      [orderAddress, { encoding: "base64", commitment: "finalized" }],
+      fetchImpl,
+      MAINNET_SOLANA_RPC
+    );
+    const order = decodeOrder(accountBytes(first.value, MAINNET_SWAP_PROGRAM, ORDER_BYTES));
+    if (order.status !== 0 || order.mint !== MAINNET_CATECOIN_MINT || order.cateGenesis !== CATE_NETWORKS.mainnet.genesis || order.cateAtoms !== "100000000" || order.tokenAtoms !== "100000000" || order.expiry < Date.now() / 1e3 + 65 * 60 || order.tokenRefundTime < order.expiry + 6 * 60 * 60 + 15 * 60) {
+      throw new Error("Mainnet order is unavailable or outside the 1 CATE test terms.");
+    }
+    const addresses2 = await mainnetAddresses(order, orderAddress);
+    const accounts = await rpc("getMultipleAccounts", [
+      [order.vault, addresses2.asset],
+      { encoding: "base64", commitment: "finalized", minContextSlot: first.context.slot }
+    ], fetchImpl, MAINNET_SOLANA_RPC);
+    if (tokenAccount(accounts.value[0], MAINNET_CATECOIN_MINT, addresses2.authority) !== 100000000n) {
+      throw new Error("Mainnet token escrow does not hold exactly 100 Catecoin.");
+    }
+    const asset = accountBytes(accounts.value[1], MAINNET_SWAP_PROGRAM, 67);
+    if (asset[0] !== 1 || !equal(asset.slice(1, 33), decodeBase58(MAINNET_CATECOIN_MINT)) || !equal(asset.slice(33, 65), decodeBase58(TOKEN_2022_PROGRAM)) || asset[65] !== 0 || asset[66] !== 1) {
+      throw new Error("The Catecoin asset is not enabled for new swaps.");
+    }
+    return {
+      ...order,
+      orderAddress,
+      programId: MAINNET_SWAP_PROGRAM,
+      assetAddress: addresses2.asset,
+      slot: accounts.context.slot,
+      tokenLabel: "Catecoin",
+      solanaNetwork: "mainnet"
+    };
+  }
+  async function verifyMatchedMainnetOrder(orderAddress, fetchImpl = fetch) {
+    decodeBase58(orderAddress);
+    if (await rpc("getGenesisHash", [], fetchImpl, MAINNET_SOLANA_RPC) !== MAINNET_SOLANA_GENESIS) {
+      throw new Error("Solana RPC is not on the pinned Mainnet cluster.");
+    }
+    await verifyMainnetProgram(fetchImpl);
+    const first = await rpc(
+      "getAccountInfo",
+      [orderAddress, { encoding: "base64", commitment: "finalized" }],
+      fetchImpl,
+      MAINNET_SOLANA_RPC
+    );
+    const initial = decodeOrder(accountBytes(first.value, MAINNET_SWAP_PROGRAM, ORDER_BYTES));
+    const canonical = await mainnetAddresses(initial, orderAddress);
+    const matched = await verifyAcceptedOrder({
+      orderAddress,
+      programId: MAINNET_SWAP_PROGRAM,
+      mint: MAINNET_CATECOIN_MINT,
+      cateNetwork: "mainnet",
+      cateRefundKey: initial.cateRefundKey,
+      solanaNetwork: "mainnet",
+      claimWindow: true
+    }, fetchImpl);
+    if (matched.status !== 1 || matched.vault !== canonical.vault || matched.cateAtoms !== "100000000" || matched.tokenAtoms !== "100000000" || matched.tokenRefundTime <= Date.now() / 1e3 + 15 * 60) {
+      throw new Error("Matched Mainnet order terms are invalid.");
+    }
+    return { ...matched, assetAddress: canonical.asset };
+  }
+  async function readMainnetOrder(orderAddress, fetchImpl = fetch) {
+    decodeBase58(orderAddress);
+    if (await rpc("getGenesisHash", [], fetchImpl, MAINNET_SOLANA_RPC) !== MAINNET_SOLANA_GENESIS) {
+      throw new Error("Solana RPC is not on the pinned Mainnet cluster.");
+    }
+    await verifyMainnetProgram(fetchImpl);
+    const info = await rpc(
+      "getAccountInfo",
+      [orderAddress, { encoding: "base64", commitment: "finalized" }],
+      fetchImpl,
+      MAINNET_SOLANA_RPC
+    );
+    if (info.value === null) return null;
+    const order = decodeOrder(accountBytes(info.value, MAINNET_SWAP_PROGRAM, ORDER_BYTES));
+    await mainnetAddresses(order, orderAddress);
+    if (order.mint !== MAINNET_CATECOIN_MINT || order.cateGenesis !== CATE_NETWORKS.mainnet.genesis || order.cateAtoms !== "100000000" || order.tokenAtoms !== "100000000") {
+      throw new Error("Mainnet order is not the fixed 1 CATE test offer.");
+    }
+    return { ...order, orderAddress, slot: info.context.slot };
+  }
+  async function verifyAcceptedOrder({ orderAddress, programId, mint, cateNetwork, cateRefundKey, solanaNetwork = "devnet", claimWindow = false }, fetchImpl = fetch) {
+    if (!["devnet", "local", "mainnet"].includes(solanaNetwork)) throw new Error("Unknown Solana network.");
+    if (cateNetwork !== (solanaNetwork === "mainnet" ? "mainnet" : "devnet")) throw new Error("Catecash and Solana networks must match.");
+    const isDevnet = solanaNetwork === "devnet";
+    const isMainnet = solanaNetwork === "mainnet";
+    const endpoint = isDevnet ? DEVNET_SOLANA_RPC : isMainnet ? MAINNET_SOLANA_RPC : LOCAL_SOLANA_RPC;
+    if (isDevnet && (programId !== DEVNET_SWAP_PROGRAM || mint !== DEVNET_CATECOIN_MINT)) {
+      throw new Error("Solana Devnet program or mock Catecoin mint does not match the pinned deployment.");
+    }
+    if (isMainnet && (programId !== MAINNET_SWAP_PROGRAM || mint !== MAINNET_CATECOIN_MINT)) {
+      throw new Error("Solana Mainnet program or Catecoin mint does not match the pinned deployment.");
+    }
+    for (const address2 of [orderAddress, programId, mint]) decodeBase58(address2);
+    if (!/^(02|03)[0-9a-f]{64}$/i.test(cateRefundKey)) throw new Error("Invalid CATE refund key.");
+    const genesis = await rpc("getGenesisHash", [], fetchImpl, endpoint);
+    decodeBase58(genesis);
+    if (isDevnet && genesis !== DEVNET_SOLANA_GENESIS) throw new Error("Solana RPC is not on the pinned Devnet cluster.");
+    if (isMainnet && genesis !== MAINNET_SOLANA_GENESIS) throw new Error("Solana RPC is not on the pinned Mainnet cluster.");
+    const first = await rpc("getAccountInfo", [orderAddress, { encoding: "base64", commitment: "finalized" }], fetchImpl, endpoint);
+    const order = decodeOrder(accountBytes(first.value, programId, ORDER_BYTES));
+    if (order.status !== 1) throw new Error("Order is not accepted on Solana.");
+    if (order.cateAtoms !== order.tokenAtoms) throw new Error("Swap is not at the fixed 100 Catecoin per 1 Catecash rate.");
+    if (order.mint !== mint || order.cateGenesis !== CATE_NETWORKS[cateNetwork].genesis) throw new Error("Order mint or Catecash network does not match.");
+    if (order.cateRefundKey !== cateRefundKey.toLowerCase()) throw new Error("Order refund key does not belong to this CATE wallet.");
+    if (order.cateRefundHeight === 0 || order.tokenRefundTime <= order.expiry || (claimWindow ? order.tokenRefundTime : order.expiry) <= Date.now() / 1e3) {
+      throw new Error("Order deadline is invalid or expired.");
+    }
+    const accounts = await rpc("getMultipleAccounts", [
+      [orderAddress, order.vault, order.takerTokenAccount, mint],
+      { encoding: "base64", commitment: "finalized", minContextSlot: first.context.slot }
+    ], fetchImpl, endpoint);
+    if (!equal(accountBytes(accounts.value[0], programId, ORDER_BYTES), accountBytes(first.value, programId, ORDER_BYTES))) {
+      throw new Error("Order changed while it was being verified.");
+    }
+    if (tokenAccount(accounts.value[1], mint) < BigInt(order.tokenAtoms)) {
+      throw new Error("Token escrow is underfunded.");
+    }
+    tokenAccount(accounts.value[2], mint, order.taker);
+    const mintBytes = accountBytes(accounts.value[3], TOKEN_2022_PROGRAM, 166, false);
+    if (mintBytes[165] !== 1 || mintBytes.slice(82, 165).some((byte) => byte !== 0)) throw new Error("Unsupported Token-2022 mint layout.");
+    let extensionOffset = 166;
+    while (extensionOffset < mintBytes.length) {
+      if (extensionOffset + 4 > mintBytes.length) throw new Error("Malformed Token-2022 mint extension.");
+      const kind = mintBytes[extensionOffset] | mintBytes[extensionOffset + 1] << 8;
+      const size = mintBytes[extensionOffset + 2] | mintBytes[extensionOffset + 3] << 8;
+      extensionOffset += 4;
+      if (kind === 0 && size === 0 && mintBytes.slice(extensionOffset).every((byte) => byte === 0)) break;
+      if (![18, 19].includes(kind) || extensionOffset + size > mintBytes.length) throw new Error("Unsupported Token-2022 mint extension.");
+      extensionOffset += size;
+    }
+    if (mintBytes[44] !== 6 || mintBytes[45] !== 1) throw new Error("Token mint must be initialized with 6 decimals.");
+    return {
+      ...order,
+      orderAddress,
+      programId,
+      slot: accounts.context.slot,
+      tokenLabel: isMainnet ? "Catecoin" : isDevnet ? "DEVNET MOCK Catecoin" : "mock token",
+      solanaNetwork
     };
   }
 
@@ -13549,13 +13723,13 @@ ${lastLines.map((line) => `  > ${line}
   function decodeMint(encodedAccount) {
     return decodeAccount(encodedAccount, getMintDecoder());
   }
-  async function fetchMint(rpc3, address2, config) {
-    const maybeAccount = await fetchMaybeMint(rpc3, address2, config);
+  async function fetchMint(rpc4, address2, config) {
+    const maybeAccount = await fetchMaybeMint(rpc4, address2, config);
     assertAccountExists(maybeAccount);
     return maybeAccount;
   }
-  async function fetchMaybeMint(rpc3, address2, config) {
-    const maybeAccount = await fetchEncodedAccount(rpc3, address2, config);
+  async function fetchMaybeMint(rpc4, address2, config) {
+    const maybeAccount = await fetchEncodedAccount(rpc4, address2, config);
     return decodeMint(maybeAccount);
   }
   function getMultisigEncoder() {
@@ -21845,7 +22019,7 @@ ${lastLines.map((line) => `  > ${line}
       }
     });
   }
-  async function resolveSeed(seed, previousMetas, instructionData, rpc3) {
+  async function resolveSeed(seed, previousMetas, instructionData, rpc4) {
     switch (seed.__kind) {
       case "Literal":
         return seed.bytes;
@@ -21869,7 +22043,7 @@ ${lastLines.map((line) => `  > ${line}
             "Invalid transfer hook seed: account-data seed references an out-of-bounds account index."
           );
         }
-        const account = await fetchEncodedAccount(rpc3, previousMetas[seed.accountIndex]);
+        const account = await fetchEncodedAccount(rpc4, previousMetas[seed.accountIndex]);
         if (!account.exists) {
           throw new Error(
             `Invalid transfer hook seed: account ${previousMetas[seed.accountIndex]} required by an account-data seed was not found.`
@@ -21884,8 +22058,8 @@ ${lastLines.map((line) => `  > ${line}
       }
     }
   }
-  async function resolveSeeds(seeds, previousMetas, instructionData, rpc3) {
-    return await Promise.all(seeds.map((seed) => resolveSeed(seed, previousMetas, instructionData, rpc3)));
+  async function resolveSeeds(seeds, previousMetas, instructionData, rpc4) {
+    return await Promise.all(seeds.map((seed) => resolveSeed(seed, previousMetas, instructionData, rpc4)));
   }
   function getExtraAccountMetaPubkeyDataDecoder() {
     return getUnionDecoder(
@@ -21914,7 +22088,7 @@ ${lastLines.map((line) => `  > ${line}
       }
     );
   }
-  async function resolvePubkeyData(config, previousMetas, instructionData, rpc3) {
+  async function resolvePubkeyData(config, previousMetas, instructionData, rpc4) {
     if (config.__kind === "InstructionData") {
       if (instructionData.length < config.index + PUBLIC_KEY_LENGTH) {
         throw new Error(
@@ -21928,7 +22102,7 @@ ${lastLines.map((line) => `  > ${line}
         "Invalid transfer hook pubkey data: account-data source references an out-of-bounds account index."
       );
     }
-    const account = await fetchEncodedAccount(rpc3, previousMetas[config.accountIndex]);
+    const account = await fetchEncodedAccount(rpc4, previousMetas[config.accountIndex]);
     if (!account.exists) {
       throw new Error(
         `Invalid transfer hook pubkey data: account ${previousMetas[config.accountIndex]} was not found.`
@@ -21941,13 +22115,13 @@ ${lastLines.map((line) => `  > ${line}
     }
     return getAddressDecoder().decode(account.data, config.dataIndex);
   }
-  async function resolveExtraAccountMeta(extraMeta, previousMetas, instructionData, transferHookProgramAddress, rpc3) {
+  async function resolveExtraAccountMeta(extraMeta, previousMetas, instructionData, transferHookProgramAddress, rpc4) {
     const { config, isSigner, isWritable } = extraMeta;
     switch (config.__kind) {
       case "Literal":
         return { address: config.address, isSigner, isWritable };
       case "PubkeyData": {
-        const address2 = await resolvePubkeyData(config.pubkeyData, previousMetas, instructionData, rpc3);
+        const address2 = await resolvePubkeyData(config.pubkeyData, previousMetas, instructionData, rpc4);
         return { address: address2, isSigner, isWritable };
       }
       case "ProgramPda":
@@ -21963,7 +22137,7 @@ ${lastLines.map((line) => `  > ${line}
           }
           programAddress = previousMetas[config.accountIndex];
         }
-        const seeds = await resolveSeeds(config.seeds, previousMetas, instructionData, rpc3);
+        const seeds = await resolveSeeds(config.seeds, previousMetas, instructionData, rpc4);
         const [address2] = await getProgramDerivedAddress({ programAddress, seeds });
         return { address: address2, isSigner, isWritable };
       }
@@ -22278,6 +22452,318 @@ ${lastLines.map((line) => `  > ${line}
     return rpc2(config, "sendTransaction", [getBase64EncodedWireTransaction(signed), { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed" }]);
   }
 
+  // src/solana-swap.js
+  var hexBytes2 = (value) => Uint8Array.from(value.match(/../g), (pair) => parseInt(pair, 16));
+  async function rpc3(method, params) {
+    const response = await fetch(MAINNET_SOLANA_RPC, {
+      method: "POST",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+    });
+    if (!response.ok) throw new Error(`Solana RPC returned HTTP ${response.status}.`);
+    const body = await response.json();
+    if (body.error || body.result == null) throw new Error(`Solana RPC rejected ${method}.`);
+    return body.result;
+  }
+  async function accountSigner(seed) {
+    if (typeof seed !== "string" || !/^[0-9a-f]{64}$/i.test(seed)) throw new Error("Invalid Solana key.");
+    const bytes = hexBytes2(seed);
+    try {
+      return await createKeyPairSignerFromPrivateKeyBytes(bytes);
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  async function confirmFinalized(signature) {
+    for (let attempt = 0; attempt < 90; attempt++) {
+      const status = (await rpc3("getSignatureStatuses", [[signature], { searchTransactionHistory: true }])).value[0];
+      if (status?.err) throw new Error("Solana transaction failed on chain.");
+      if (status?.confirmationStatus === "finalized") return;
+      await new Promise((resolve) => setTimeout(resolve, 1e3));
+    }
+    throw new Error("Solana finalization timed out. Recheck the order before retrying.");
+  }
+  async function submit(signer2, instructions) {
+    const latest = (await rpc3("getLatestBlockhash", [{ commitment: "confirmed" }])).value;
+    const lifetime = { blockhash: blockhash(latest.blockhash), lastValidBlockHeight: BigInt(latest.lastValidBlockHeight) };
+    const message = appendTransactionMessageInstructions(
+      instructions,
+      setTransactionMessageLifetimeUsingBlockhash(
+        lifetime,
+        setTransactionMessageFeePayerSigner(signer2, createTransactionMessage({ version: 0 }))
+      )
+    );
+    const signed = await signTransactionMessageWithSigners(message);
+    const signature = await rpc3("sendTransaction", [
+      getBase64EncodedWireTransaction(signed),
+      { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed" }
+    ]);
+    await confirmFinalized(signature);
+    return signature;
+  }
+  async function verifyCluster2() {
+    if (await rpc3("getGenesisHash", []) !== MAINNET_SOLANA_GENESIS) throw new Error("Solana RPC is not Mainnet.");
+  }
+  async function swapAddresses(maker, id) {
+    const programAddress = address(MAINNET_SWAP_PROGRAM);
+    const [order] = await getProgramDerivedAddress({ programAddress, seeds: ["order", decodeBase58(maker), id] });
+    const [vault2] = await getProgramDerivedAddress({ programAddress, seeds: ["vault", decodeBase58(order)] });
+    const [authority] = await getProgramDerivedAddress({ programAddress, seeds: ["authority", decodeBase58(order)] });
+    const [asset] = await getProgramDerivedAddress({ programAddress, seeds: ["asset", decodeBase58(MAINNET_CATECOIN_MINT)] });
+    return { order, vault: vault2, authority, asset };
+  }
+  async function mainnetOrderAddress(seed, orderId) {
+    if (!/^[0-9a-f]{64}$/i.test(orderId)) throw new Error("Invalid order ID.");
+    const maker = await accountSigner(seed);
+    return (await swapAddresses(maker.address, hexBytes2(orderId))).order;
+  }
+  async function postMainnetSwap(seed, cateClaimKey, secretHash, orderId, expiry, refundTime) {
+    if (!/^(02|03)[0-9a-f]{64}$/i.test(cateClaimKey) || !/^[0-9a-f]{64}$/i.test(secretHash) || !/^[0-9a-f]{64}$/i.test(orderId)) {
+      throw new Error("Invalid maker swap keys or order ID.");
+    }
+    const now = Math.floor(Date.now() / 1e3);
+    if (!Number.isSafeInteger(expiry) || !Number.isSafeInteger(refundTime) || expiry < now + 2 * 60 * 60 || refundTime < expiry + 6 * 60 * 60 + 15 * 60) {
+      throw new Error("Mainnet swap deadlines are too short.");
+    }
+    await verifyCluster2();
+    await verifyMainnetProgram();
+    const maker = await accountSigner(seed);
+    const addresses2 = await swapAddresses(maker.address, hexBytes2(orderId));
+    const [source] = await findAssociatedTokenPda({
+      owner: maker.address,
+      tokenProgram: address(TOKEN_2022_PROGRAM_ADDRESS),
+      mint: address(MAINNET_CATECOIN_MINT)
+    });
+    const balance = await rpc3("getTokenAccountBalance", [source, { commitment: "finalized" }]);
+    if (BigInt(balance.value.amount) < 100000000n) throw new Error("At least 100 Catecoin is needed to offer 1 CATE.");
+    const data = new Uint8Array(162);
+    const view2 = new DataView(data.buffer);
+    data[0] = 0;
+    data.set(hexBytes2(orderId), 1);
+    data.set(hexBytes2("050bf7476db81684aeb38337fc931bd8bc4480fde43fb0a14fef172f85c5c323"), 33);
+    view2.setBigUint64(65, 100000000n, true);
+    view2.setBigUint64(73, 100000000n, true);
+    data.set(hexBytes2(cateClaimKey), 81);
+    data.set(hexBytes2(secretHash), 114);
+    view2.setBigInt64(146, BigInt(expiry), true);
+    view2.setBigInt64(154, BigInt(refundTime), true);
+    const ix = {
+      programAddress: address(MAINNET_SWAP_PROGRAM),
+      data,
+      accounts: [
+        { address: maker.address, role: AccountRole.WRITABLE_SIGNER },
+        { address: addresses2.order, role: AccountRole.WRITABLE },
+        { address: addresses2.vault, role: AccountRole.WRITABLE },
+        { address: source, role: AccountRole.WRITABLE },
+        { address: address(MAINNET_CATECOIN_MINT), role: AccountRole.READONLY },
+        { address: address(TOKEN_2022_PROGRAM_ADDRESS), role: AccountRole.READONLY },
+        { address: address("11111111111111111111111111111111"), role: AccountRole.READONLY },
+        { address: addresses2.asset, role: AccountRole.READONLY }
+      ]
+    };
+    const signature = await submit(maker, [ix]);
+    const account = await rpc3("getAccountInfo", [addresses2.order, { encoding: "base64", commitment: "finalized" }]);
+    if (account.value?.owner !== MAINNET_SWAP_PROGRAM) throw new Error("Posted order owner does not match.");
+    const bytes = Uint8Array.from(atob(account.value.data[0]), (char) => char.charCodeAt(0));
+    const order = decodeOrder(bytes);
+    if (order.status !== 0 || order.id !== orderId.toLowerCase() || order.maker !== maker.address || order.secretHash !== secretHash.toLowerCase() || order.vault !== addresses2.vault) {
+      throw new Error("Posted order terms changed.");
+    }
+    return { orderAddress: addresses2.order, signature, sourceTokenAccount: source };
+  }
+  async function recoverMainnetSwap(seed, orderAddress, orderId, mode) {
+    if (!["cancel", "refund"].includes(mode) || !/^[0-9a-f]{64}$/i.test(orderId)) {
+      throw new Error("Invalid Solana recovery request.");
+    }
+    await verifyCluster2();
+    await verifyMainnetProgram();
+    const maker = await accountSigner(seed);
+    const addresses2 = await swapAddresses(maker.address, hexBytes2(orderId));
+    if (addresses2.order !== orderAddress) throw new Error("Order does not belong to this maker account.");
+    const [source] = await findAssociatedTokenPda({
+      owner: maker.address,
+      tokenProgram: address(TOKEN_2022_PROGRAM_ADDRESS),
+      mint: address(MAINNET_CATECOIN_MINT)
+    });
+    const ix = {
+      programAddress: address(MAINNET_SWAP_PROGRAM),
+      data: Uint8Array.of(mode === "cancel" ? 2 : 4),
+      accounts: [
+        { address: maker.address, role: AccountRole.READONLY_SIGNER },
+        { address: address(orderAddress), role: AccountRole.WRITABLE },
+        { address: addresses2.vault, role: AccountRole.WRITABLE },
+        { address: source, role: AccountRole.WRITABLE },
+        { address: address(MAINNET_CATECOIN_MINT), role: AccountRole.READONLY },
+        { address: addresses2.authority, role: AccountRole.READONLY },
+        { address: address(TOKEN_2022_PROGRAM_ADDRESS), role: AccountRole.READONLY },
+        { address: maker.address, role: AccountRole.WRITABLE },
+        { address: addresses2.asset, role: AccountRole.READONLY }
+      ]
+    };
+    return { signature: await submit(maker, [ix]), orderAddress };
+  }
+  async function acceptMainnetSwap(seed, orderAddress, cateRefundKey, cateRefundHeight) {
+    await verifyCluster2();
+    const order = await verifyOpenMainnetOrder(orderAddress);
+    const taker = await accountSigner(seed);
+    if (order.maker === taker.address) throw new Error("Maker and taker must use different accounts.");
+    if (!/^(02|03)[0-9a-f]{64}$/i.test(cateRefundKey) || !Number.isSafeInteger(cateRefundHeight) || cateRefundHeight < 1) {
+      throw new Error("Invalid CATE refund terms.");
+    }
+    const [recipient] = await findAssociatedTokenPda({
+      owner: taker.address,
+      tokenProgram: address(TOKEN_2022_PROGRAM_ADDRESS),
+      mint: address(MAINNET_CATECOIN_MINT)
+    });
+    const createRecipient = getCreateAssociatedTokenIdempotentInstruction({
+      payer: taker,
+      ata: recipient,
+      owner: taker.address,
+      mint: address(MAINNET_CATECOIN_MINT),
+      tokenProgram: address(TOKEN_2022_PROGRAM_ADDRESS)
+    });
+    const data = new Uint8Array(38);
+    data[0] = 1;
+    data.set(hexBytes2(cateRefundKey), 1);
+    new DataView(data.buffer).setUint32(34, cateRefundHeight, true);
+    const accept = {
+      programAddress: address(MAINNET_SWAP_PROGRAM),
+      data,
+      accounts: [
+        { address: taker.address, role: AccountRole.READONLY_SIGNER },
+        { address: address(orderAddress), role: AccountRole.WRITABLE },
+        { address: recipient, role: AccountRole.READONLY },
+        { address: address(order.assetAddress), role: AccountRole.READONLY }
+      ]
+    };
+    const signature = await submit(taker, [createRecipient, accept]);
+    const matched = await verifyAcceptedOrder({
+      orderAddress,
+      programId: MAINNET_SWAP_PROGRAM,
+      mint: MAINNET_CATECOIN_MINT,
+      cateNetwork: "mainnet",
+      cateRefundKey,
+      solanaNetwork: "mainnet"
+    });
+    if (matched.taker !== taker.address || matched.takerTokenAccount !== recipient || matched.cateRefundHeight !== cateRefundHeight || matched.id !== order.id || matched.secretHash !== order.secretHash) {
+      throw new Error("Accepted order differs from the offer.");
+    }
+    return { order: matched, signature, recipient };
+  }
+  async function claimMainnetSwap(seed, orderAddress, cateRefundKey, secretHex) {
+    if (!/^[0-9a-f]{64}$/i.test(secretHex)) throw new Error("Invalid revealed CATE secret.");
+    await verifyCluster2();
+    await verifyMainnetProgram();
+    const taker = await accountSigner(seed);
+    const order = await verifyAcceptedOrder({
+      orderAddress,
+      programId: MAINNET_SWAP_PROGRAM,
+      mint: MAINNET_CATECOIN_MINT,
+      cateNetwork: "mainnet",
+      cateRefundKey,
+      solanaNetwork: "mainnet",
+      claimWindow: true
+    });
+    if (order.taker !== taker.address) throw new Error("This is not your Solana order.");
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", hexBytes2(secretHex)));
+    if (Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("") !== order.secretHash) {
+      throw new Error("Revealed CATE secret does not match the Solana order.");
+    }
+    const programAddress = address(MAINNET_SWAP_PROGRAM);
+    const [authority] = await getProgramDerivedAddress({ programAddress, seeds: ["authority", decodeBase58(orderAddress)] });
+    const [asset] = await getProgramDerivedAddress({ programAddress, seeds: ["asset", decodeBase58(MAINNET_CATECOIN_MINT)] });
+    const data = new Uint8Array(33);
+    data[0] = 3;
+    data.set(hexBytes2(secretHex), 1);
+    const claim = {
+      programAddress,
+      data,
+      accounts: [
+        { address: taker.address, role: AccountRole.READONLY_SIGNER },
+        { address: address(orderAddress), role: AccountRole.WRITABLE },
+        { address: address(order.vault), role: AccountRole.WRITABLE },
+        { address: address(order.takerTokenAccount), role: AccountRole.WRITABLE },
+        { address: address(MAINNET_CATECOIN_MINT), role: AccountRole.READONLY },
+        { address: authority, role: AccountRole.READONLY },
+        { address: address(TOKEN_2022_PROGRAM_ADDRESS), role: AccountRole.READONLY },
+        { address: address(order.maker), role: AccountRole.WRITABLE },
+        { address: asset, role: AccountRole.READONLY }
+      ]
+    };
+    const signature = await submit(taker, [claim]);
+    return { signature, orderAddress };
+  }
+
+  // src/swap-claim.js
+  var fromHex = (value) => Uint8Array.from(value.match(/../g), (pair) => parseInt(pair, 16));
+  var toHex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  function pushAt(bytes, start) {
+    let length = bytes[start], offset = start + 1;
+    if (length === 76) {
+      length = bytes[offset];
+      offset++;
+    }
+    if (!Number.isSafeInteger(length) || length < 1 || offset + length > bytes.length) {
+      throw new Error("CATE claim script has an invalid push.");
+    }
+    return { data: bytes.slice(offset, offset + length), next: offset + length };
+  }
+  async function revealedSwapSecret({
+    fundingTxid,
+    claimTxid,
+    lockScriptHex,
+    redeemScriptHex,
+    cateAtoms: cateAtoms2,
+    secretHash
+  }, getTransaction = cateTransaction) {
+    for (const value of [fundingTxid, claimTxid, secretHash]) {
+      if (!/^[0-9a-f]{64}$/i.test(value)) throw new Error("Invalid swap transaction or hash.");
+    }
+    if (!/^(?:[0-9a-f]{2})+$/i.test(lockScriptHex) || !/^(?:[0-9a-f]{2})+$/i.test(redeemScriptHex) || !Number.isSafeInteger(cateAtoms2) || cateAtoms2 < 1e6) {
+      throw new Error("Invalid saved swap lock.");
+    }
+    const [funding, claim] = await Promise.all([
+      getTransaction("mainnet", fundingTxid),
+      getTransaction("mainnet", claimTxid)
+    ]);
+    if (funding.confirmations < 10 || claim.confirmations < 3 || funding.vout?.[0]?.index !== 0 || funding.vout[0].value !== String(cateAtoms2) || funding.vout[0].script_hex?.toLowerCase() !== lockScriptHex.toLowerCase()) {
+      throw new Error("CATE funding lock is not confirmed or does not match the saved swap.");
+    }
+    const input = claim.vin?.find((item) => item.txid?.toLowerCase() === fundingTxid.toLowerCase() && item.vout === 0);
+    if (!input || !/^(?:[0-9a-f]{2})+$/i.test(input.script_sig_hex ?? "")) {
+      throw new Error("CATE claim does not spend this swap lock.");
+    }
+    const bytes = fromHex(input.script_sig_hex);
+    const signature = pushAt(bytes, 0);
+    if (signature.data.length < 9 || signature.data.at(-1) !== 1) throw new Error("Invalid CATE claim signature encoding.");
+    const secret = pushAt(bytes, signature.next);
+    if (secret.data.length !== 32 || bytes[secret.next] !== 81) throw new Error("CATE claim did not use the secret branch.");
+    const redeem = pushAt(bytes, secret.next + 1);
+    if (redeem.next !== bytes.length || toHex(redeem.data) !== redeemScriptHex.toLowerCase()) {
+      throw new Error("CATE claim used a different redeem script.");
+    }
+    const digest = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", secret.data)));
+    if (digest !== secretHash.toLowerCase()) throw new Error("Revealed secret does not match the Solana order.");
+    return toHex(secret.data);
+  }
+  async function findRevealedSwapSecret({ fundingTxid, lockAddress, ...terms }, getTransaction = cateTransaction, getAddressTxids = cateAddressTxids, getStatus = gatewayStatus) {
+    if (!/^[1-9A-HJ-NP-Za-km-z]{20,100}$/.test(lockAddress)) throw new Error("Invalid swap lock address.");
+    const funding = await getTransaction("mainnet", fundingTxid);
+    if (funding.confirmations < 10) return null;
+    const tip = await getStatus("mainnet");
+    const index = await getAddressTxids("mainnet", lockAddress, funding.height, tip.height);
+    for (const claimTxid of index.txids) {
+      if (claimTxid.toLowerCase() === fundingTxid.toLowerCase()) continue;
+      try {
+        const secret = await revealedSwapSecret({ fundingTxid, claimTxid, ...terms }, getTransaction);
+        return { claimTxid, secret };
+      } catch {
+      }
+    }
+    return null;
+  }
+
   // src/popup.js
   var $2 = (id) => document.getElementById(id);
   var screens = ["home", "asset", "send", "review", "receive", "shield", "trade", "solana", "settings"];
@@ -22295,6 +22781,7 @@ ${lastLines.map((line) => `  > ${line}
   var scanPromise = null;
   var scanState = null;
   var shieldRewardAvailable = false;
+  var tradeOffer = null;
   var idleLock = createIdleLock(() => lockWallet("Wallet locked after inactivity."));
   function notice(message, error = false) {
     $2("notice").textContent = message;
@@ -22316,6 +22803,7 @@ ${lastLines.map((line) => `  > ${line}
   function navigate(screen) {
     if (!screens.includes(screen) || !secrets) return;
     if (["solana", "trade"].includes(screen) && (!solanaEnabled || !secrets.solanaSeed)) return;
+    if (screen === "trade" && network !== "mainnet") return;
     if (currentScreen === "review" && screen !== "review" && reviewResolver) {
       const resolve = reviewResolver;
       reviewResolver = null;
@@ -22330,13 +22818,16 @@ ${lastLines.map((line) => `  > ${line}
     notice("");
     $2("wallet").scrollIntoView({ block: "start" });
     if (screen === "shield") loadShieldCandidate().catch((error) => notice(error.message, true));
-    if (screen === "trade") clearTradeResult();
+    if (screen === "trade") {
+      clearTradeResult();
+      renderSwapRecords();
+    }
     if (screen === "solana") refreshSolana().catch((error) => notice(error.message, true));
   }
   function updateSolanaVisibility() {
     $2("solana-home").hidden = !solanaEnabled || !secrets?.solanaSeed;
     document.querySelectorAll('[data-screen="trade"]').forEach((button) => {
-      button.hidden = !solanaEnabled || !secrets?.solanaSeed;
+      button.hidden = network !== "mainnet" || !solanaEnabled || !secrets?.solanaSeed;
     });
     $2("solana-enabled").checked = solanaEnabled;
     $2("solana-backup-note").hidden = !solanaEnabled || solanaBackupReady;
@@ -22453,18 +22944,263 @@ ${lastLines.map((line) => `  > ${line}
     $2("trade-result").hidden = true;
   }
   function showTradeOrder(order) {
+    $2("trade-result").querySelector(".trade-result-head strong").textContent = order.status === 0 ? "Available and funded" : "Accepted and funded";
     $2("trade-cate").textContent = formatUnits(order.cateAtoms, 8);
     $2("trade-token").textContent = formatUnits(order.tokenAtoms, 6);
     $2("trade-id").textContent = order.id;
-    $2("trade-recipient").textContent = order.takerTokenAccount;
+    $2("trade-recipient").textContent = order.status === 0 ? "Your Solana account after acceptance" : order.takerTokenAccount;
     $2("trade-claim-key").textContent = order.makerCateClaimKey;
     $2("trade-hash").textContent = order.secretHash;
-    $2("trade-refund-height").textContent = `${order.cateRefundHeight} \xB7 ${order.cateRefundHeight - order.cateTipHeight} blocks left`;
+    const refundHeight = order.cateRefundHeight || order.plannedRefundHeight;
+    $2("trade-refund-height").textContent = refundHeight ? `${refundHeight} \xB7 ${refundHeight - order.cateTipHeight} blocks left` : "Set on acceptance";
     $2("trade-expiry").textContent = new Date(order.expiry * 1e3).toLocaleString();
     $2("trade-refund-time").textContent = new Date(order.tokenRefundTime * 1e3).toLocaleString();
     $2("trade-slot").textContent = `Confirmed at Solana slot ${order.slot}`;
     $2("trade-token-label").textContent = order.tokenLabel;
     $2("trade-result").hidden = false;
+  }
+  var randomHex = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  var hexFrom = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  async function sha256Hex(hex2) {
+    return hexFrom(new Uint8Array(await crypto.subtle.digest(
+      "SHA-256",
+      Uint8Array.from(hex2.match(/../g), (pair) => parseInt(pair, 16))
+    )));
+  }
+  function catePublicKey(secretHex) {
+    const bytes = Uint8Array.from(secretHex.match(/../g), (pair) => parseInt(pair, 16));
+    try {
+      return hexFrom(hr(bytes));
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  function swapRecords() {
+    return Array.isArray(secrets?.swaps) ? secrets.swaps : [];
+  }
+  function downloadSwapBackup(encrypted, orderId) {
+    const blob = new Blob([JSON.stringify(encrypted, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob), link = document.createElement("a");
+    link.href = url;
+    link.download = `catecash-swap-backup-${orderId.slice(0, 8)}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1e3);
+  }
+  async function saveSwapRecord(record) {
+    if (swapRecords().some((item) => item.orderAddress === record.orderAddress)) {
+      throw new Error("This order already has a saved recovery record.");
+    }
+    const password = prompt("Enter the wallet password to encrypt and back up this swap recovery record:");
+    if (password === null) return false;
+    const opened = await decryptVault(vault, password);
+    if (opened.cateKey !== secrets?.cateKey || opened.solanaSeed !== secrets?.solanaSeed) {
+      throw new Error("Unlocked wallet changed. Lock and reopen it before swapping.");
+    }
+    const next = { ...secrets, swaps: [...swapRecords(), record] };
+    const encrypted = await encryptVault(next, password);
+    await chrome.storage.local.set({ vault: encrypted });
+    vault = encrypted;
+    secrets = next;
+    downloadSwapBackup(encrypted, record.orderId);
+    renderSwapRecords();
+    return true;
+  }
+  function renderSwapRecords() {
+    const root = $2("trade-records");
+    root.replaceChildren();
+    const records = swapRecords();
+    if (!records.length) {
+      const empty2 = document.createElement("p");
+      empty2.className = "muted";
+      empty2.textContent = "No swaps saved in this wallet.";
+      root.append(empty2);
+      return;
+    }
+    for (const record of records) {
+      const card = document.createElement("div");
+      card.className = "trade-saved-item";
+      const label = document.createElement("strong");
+      label.textContent = record.role === "maker" ? "Offer 100 Catecoin \u2192 1 CATE" : "Pay 1 CATE \u2192 100 Catecoin";
+      const code = document.createElement("code");
+      code.textContent = record.orderAddress;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary wide";
+      button.textContent = "Check and continue";
+      button.addEventListener("click", () => run(button, () => continueSwap(record)));
+      card.append(label, code, button);
+      root.append(card);
+    }
+  }
+  async function acceptAndFundSwap(record) {
+    const activeSecrets = secrets;
+    const status = await gatewayStatus("mainnet");
+    if (status.height >= record.refundHeight - 60) throw new Error("CATE refund height is too close. Prepare a fresh offer.");
+    const open = await verifyOpenMainnetOrder(record.orderAddress);
+    if (open.id !== record.orderId || open.secretHash !== record.secretHash || open.makerCateClaimKey !== record.makerCateClaimKey) throw new Error("Offer changed after refund preparation.");
+    if (!confirm("Accept this Mainnet order and lock 1 CATE? Your encrypted backup must contain the saved refund transaction.")) return;
+    if (secrets !== activeSecrets) return;
+    const accepted = await acceptMainnetSwap(
+      activeSecrets.solanaSeed,
+      record.orderAddress,
+      record.cateRefundKey,
+      record.refundHeight
+    );
+    if (accepted.order.cateRefundHeight !== record.refundHeight) throw new Error("Accepted CATE refund terms changed.");
+    const txid = await broadcastCate("mainnet", record.fundingHex);
+    if (txid.toLowerCase() !== record.fundingTxid) throw new Error("CATE gateway returned a different lock transaction.");
+    notice(`CATE lock submitted: ${txid}. Check this swap again after the maker claims CATE.`);
+  }
+  async function continueTakerSwap(record, order) {
+    const activeSecrets = secrets;
+    const owner = await solanaAddress(activeSecrets.solanaSeed);
+    if (order.status === 0) {
+      await acceptAndFundSwap(record);
+      return;
+    }
+    if (![1, 2, 4].includes(order.status) || order.taker !== owner || order.cateRefundKey !== record.cateRefundKey || order.cateRefundHeight !== record.refundHeight || order.secretHash !== record.secretHash) throw new Error("Onchain swap does not match this recovery record.");
+    if (order.status === 2) {
+      notice("This swap has settled. Your Catecoin was released.");
+      await refreshSolana();
+      return;
+    }
+    let funding;
+    try {
+      funding = await cateTransaction("mainnet", record.fundingTxid);
+    } catch {
+      const tip2 = await gatewayStatus("mainnet");
+      if (tip2.height >= record.refundHeight - 60 || Date.now() / 1e3 >= order.expiry - 15 * 60) {
+        throw new Error("The CATE lock was not found and its safe funding window has closed. Do not broadcast it.");
+      }
+      if (!confirm("Solana acceptance is finalized, but the CATE lock is not visible. Broadcast the saved CATE funding transaction now?")) return;
+      const txid = await broadcastCate("mainnet", record.fundingHex);
+      if (txid.toLowerCase() !== record.fundingTxid) throw new Error("CATE gateway returned a different lock transaction.");
+      notice(`CATE lock submitted: ${txid}`);
+      return;
+    }
+    if (funding.vout?.[0]?.value !== "100000000" || funding.vout[0].script_hex?.toLowerCase() !== record.lockScriptHex) {
+      throw new Error("CATE lock on chain does not match the saved HTLC.");
+    }
+    const revealed = await findRevealedSwapSecret({
+      fundingTxid: record.fundingTxid,
+      lockAddress: record.lockAddress,
+      lockScriptHex: record.lockScriptHex,
+      redeemScriptHex: record.redeemScriptHex,
+      cateAtoms: 1e8,
+      secretHash: record.secretHash
+    });
+    if (revealed && order.status === 1) {
+      if (!confirm("The maker claimed CATE and revealed the secret. Claim your 100 Catecoin now?")) return;
+      if (secrets !== activeSecrets) return;
+      const result = await claimMainnetSwap(
+        activeSecrets.solanaSeed,
+        record.orderAddress,
+        record.cateRefundKey,
+        revealed.secret
+      );
+      notice(`100 Catecoin claim finalized: ${result.signature}`);
+      await refreshSolana();
+      return;
+    }
+    const tip = await gatewayStatus("mainnet");
+    if (tip.height >= record.refundHeight && order.status !== 2) {
+      if (!confirm("The CATE refund height has arrived. Broadcast your saved CATE refund?")) return;
+      const txid = await broadcastCate("mainnet", record.refundHex);
+      if (txid.toLowerCase() !== record.refundTxid) throw new Error("CATE refund transaction ID changed.");
+      notice(`CATE refund submitted: ${txid}`);
+      return;
+    }
+    notice(`CATE lock has ${funding.confirmations} confirmations. Waiting for the maker's CATE claim.`);
+  }
+  async function continueMakerSwap(record, order) {
+    const activeSecrets = secrets;
+    const owner = await solanaAddress(activeSecrets.solanaSeed);
+    if (order.maker !== owner || order.id !== record.orderId || order.secretHash !== record.secretHash || order.makerCateClaimKey !== record.makerCateClaimKey) {
+      throw new Error("Onchain offer does not match this wallet.");
+    }
+    if (order.status === 0) {
+      if (!confirm("Offer is open. Press OK to keep it posted, or Cancel to recover the 100 Catecoin.")) {
+        const recovered = await recoverMainnetSwap(activeSecrets.solanaSeed, record.orderAddress, record.orderId, "cancel");
+        notice(`Open offer canceled and Catecoin recovered: ${recovered.signature}`);
+        return;
+      }
+      notice(`Offer is open. Share this Solana order address: ${record.orderAddress}`);
+      return;
+    }
+    if (order.status === 2) {
+      notice("This offer settled. The taker claimed the 100 Catecoin.");
+      return;
+    }
+    if (order.status === 3 || order.status === 4) {
+      notice("This offer was recovered on Solana.");
+      return;
+    }
+    if (Date.now() / 1e3 >= order.tokenRefundTime) {
+      const recovered = await recoverMainnetSwap(activeSecrets.solanaSeed, record.orderAddress, record.orderId, "refund");
+      notice(`Catecoin refunded after the swap deadline: ${recovered.signature}`);
+      return;
+    }
+    const matched = await verifyMatchedMainnetOrder(record.orderAddress);
+    const sign = await loadSigner();
+    const lock = sign.swapLock({
+      network: "mainnet",
+      maker_claim_key_hex: record.makerCateClaimKey,
+      taker_refund_key_hex: matched.cateRefundKey,
+      secret_hash_hex: record.secretHash,
+      refund_height: matched.cateRefundHeight
+    });
+    const utxos = await spendableUtxos("mainnet", lock.lock_address);
+    const coin = utxos.utxos.find((item) => item.value === "100000000" && item.script_hex.toLowerCase() === lock.lock_script_hex);
+    if (!coin) {
+      notice("The CATE lock is not ten blocks deep yet. Check this offer again shortly.");
+      return;
+    }
+    if (utxos.height >= matched.cateRefundHeight - 20) throw new Error("Too close to the CATE refund height to claim safely.");
+    const funding = await cateTransaction("mainnet", coin.txid);
+    if (funding.confirmations < 10 || funding.vout?.[0]?.script_hex?.toLowerCase() !== lock.lock_script_hex) {
+      throw new Error("CATE lock has not passed the confirmation check.");
+    }
+    const claim = sign.claimSwap({
+      network: "mainnet",
+      maker_secret_hex: activeSecrets.cateKey,
+      taker_refund_key_hex: matched.cateRefundKey,
+      swap_secret_hex: record.swapSecretHex,
+      funding_hex: funding.raw_hex,
+      cate_atoms: 1e8,
+      refund_height: matched.cateRefundHeight,
+      tx_expiry_height: utxos.height + 5e3
+    });
+    if (claim.funding_txid.toLowerCase() !== coin.txid.toLowerCase() || claim.lock_address !== lock.lock_address) {
+      throw new Error("Prepared CATE claim does not match the lock.");
+    }
+    if (!confirm("Claim 1 CATE? This reveals the secret, allowing the taker to collect 100 Catecoin.")) return;
+    if (secrets !== activeSecrets) return;
+    const txid = await broadcastCate("mainnet", claim.claim_hex);
+    if (txid.toLowerCase() !== claim.claim_txid) throw new Error("CATE claim transaction ID changed.");
+    notice(`CATE claim submitted: ${txid}`);
+  }
+  async function continueSwap(record) {
+    if (!secrets || network !== "mainnet" || !solanaEnabled || !secrets.solanaSeed) {
+      throw new Error("Unlock the Mainnet wallet and enable Solana first.");
+    }
+    const order = await readMainnetOrder(record.orderAddress);
+    if (!order && record.role === "maker" && Number.isSafeInteger(record.expiry) && record.expiry > Date.now() / 1e3 + 2 * 60 * 60) {
+      if (!confirm("This saved offer is not on Solana yet. Post its 100 Catecoin now?")) return;
+      const posted = await postMainnetSwap(
+        secrets.solanaSeed,
+        record.makerCateClaimKey,
+        record.secretHash,
+        record.orderId,
+        record.expiry,
+        record.tokenRefundTime
+      );
+      notice(`Offer finalized. Share this address: ${posted.orderAddress}`);
+      return;
+    }
+    if (!order) throw new Error("Saved swap order is missing on Solana or its posting window passed.");
+    if (record.role === "taker") return continueTakerSwap(record, order);
+    if (record.role === "maker") return continueMakerSwap(record, order);
+    throw new Error("Unknown saved swap role.");
   }
   function updateReceive() {
     if (!addresses) return;
@@ -22550,6 +23286,7 @@ ${lastLines.map((line) => `  > ${line}
     updateReceive();
     updateDetail();
     clearTradeResult();
+    renderSwapRecords();
     idleLock.start();
     view("wallet");
     navigate("home");
@@ -22655,6 +23392,8 @@ ${lastLines.map((line) => `  > ${line}
     updateBalance("\u2014");
     $2("cate-send-form").reset();
     clearTradeResult();
+    tradeOffer = null;
+    $2("trade-taker-actions").hidden = true;
     currentScreen = "home";
     view("locked");
     notice(message);
@@ -22769,49 +23508,118 @@ Destination: ${transaction.shielded_address}`);
   $2("trade-order-form").addEventListener("submit", (event) => {
     event.preventDefault();
     run(event.submitter, async () => {
-      if (!secrets || network !== "devnet") throw new Error("Select Catecash Devnet in Settings for the swap rehearsal.");
+      if (!secrets || network !== "mainnet" || !solanaEnabled || !secrets.solanaSeed) throw new Error("Enable Solana in the Mainnet wallet first.");
       clearTradeResult();
-      const activeSecrets = secrets;
-      const privateKey = Uint8Array.from(activeSecrets.cateKey.match(/.{2}/g), (byte) => parseInt(byte, 16));
-      let cateRefundKey;
-      try {
-        cateRefundKey = Array.from(hr(privateKey), (byte) => byte.toString(16).padStart(2, "0")).join("");
-      } finally {
-        privateKey.fill(0);
-      }
-      const solanaNetwork = $2("trade-solana-network").value;
-      const settings = {
-        orderAddress: $2("trade-order").value.trim(),
-        programId: solanaNetwork === "devnet" ? DEVNET_SWAP_PROGRAM : $2("trade-program").value.trim(),
-        mint: solanaNetwork === "devnet" ? DEVNET_CATECOIN_MINT : $2("trade-mint").value.trim(),
-        cateNetwork: network,
-        cateRefundKey,
-        solanaNetwork
-      };
-      const order = await verifyAcceptedOrder(settings);
-      if (order.taker !== await solanaAddress(activeSecrets.solanaSeed)) throw new Error("This swap belongs to a different Solana account.");
-      const cateStatus = await gatewayStatus("devnet");
-      if (cateStatus.height >= order.cateRefundHeight) throw new Error("The CATE refund height has already arrived.");
-      if (secrets !== activeSecrets || network !== "devnet") return;
-      await chrome.storage.local.set({ localTradeConfig: {
-        orderAddress: settings.orderAddress,
-        programId: settings.programId,
-        mint: settings.mint,
-        solanaNetwork
-      } });
-      showTradeOrder({ ...order, cateTipHeight: cateStatus.height });
-      notice(`Accepted order verified against ${solanaNetwork === "devnet" ? "Solana Devnet" : "the local Solana validator"}.`);
+      const orderAddress = $2("trade-order").value.trim();
+      const order = await verifyOpenMainnetOrder(orderAddress);
+      if (order.maker === await solanaAddress(secrets.solanaSeed)) throw new Error("You cannot accept your own offer. Use the saved maker record to track it.");
+      const cateStatus = await gatewayStatus("mainnet");
+      tradeOffer = { ...order, cateTipHeight: cateStatus.height };
+      await chrome.storage.local.set({ localTradeConfig: { orderAddress } });
+      showTradeOrder(tradeOffer);
+      $2("trade-taker-actions").hidden = false;
+      $2("trade-prepare").hidden = swapRecords().some((item) => item.orderAddress === orderAddress);
+      notice("Funded Mainnet offer verified. Prepare and save the CATE refund before accepting.");
     });
   });
   function updateTradeNetwork() {
-    const local = $2("trade-solana-network").value === "local";
-    $2("trade-local-fields").hidden = !local;
-    $2("trade-mode").textContent = local ? "LOCAL TEST" : "DEVNET TEST";
-    $2("trade-check-label").textContent = local ? "Verify on local validator" : "Verify on Solana Devnet";
-    $2("trade-info-text").textContent = local ? "Local validator rehearsal with a mock mint. No public swap is live." : "Solana Devnet uses mock Catecoin with no cash value. CATE funding remains unavailable until refund recovery is built.";
+    $2("trade-local-fields").hidden = true;
+    $2("trade-mode").textContent = "MAINNET";
+    $2("trade-check-label").textContent = "Verify funded offer";
+    $2("trade-pair-token").textContent = "Catecoin";
+    $2("trade-info-text").textContent = "Each swap has a funded maker and one taker. The fixed rate is 100 Catecoin for 1 CATE.";
     clearTradeResult();
+    tradeOffer = null;
+    $2("trade-taker-actions").hidden = true;
   }
   $2("trade-solana-network").addEventListener("change", updateTradeNetwork);
+  $2("trade-direction").addEventListener("change", () => {
+    const maker = $2("trade-direction").value === "make";
+    $2("trade-maker-actions").hidden = !maker;
+    $2("trade-order-form").hidden = maker;
+    $2("trade-result").hidden = true;
+    $2("trade-taker-actions").hidden = true;
+    $2("trade-pair-token").textContent = maker ? "CATE" : "Catecoin";
+    tradeOffer = null;
+  });
+  $2("trade-prepare").addEventListener("click", (event) => run(event.currentTarget, async () => {
+    if (!tradeOffer || network !== "mainnet" || !solanaBackupReady) throw new Error("Verify an open offer and back up the Solana wallet first.");
+    const activeSecrets = secrets;
+    const order = await verifyOpenMainnetOrder(tradeOffer.orderAddress);
+    if (order.id !== tradeOffer.id || order.secretHash !== tradeOffer.secretHash) throw new Error("Offer changed. Verify it again.");
+    const coins = await spendableUtxos("mainnet", addresses.cateAddress);
+    const coin = coins.utxos.filter((item) => BigInt(item.value) >= 100010000n).sort((a, b) => BigInt(a.value) < BigInt(b.value) ? -1 : 1)[0];
+    if (!coin) throw new Error("A confirmed transparent CATE output of at least 1.0001 CATE is needed.");
+    const refundHeight = coins.height + 864;
+    const sign = await loadSigner();
+    const prepared = sign.prepareSwap({
+      network: "mainnet",
+      secret_hex: activeSecrets.cateKey,
+      maker_claim_key_hex: order.makerCateClaimKey,
+      secret_hash_hex: order.secretHash,
+      cate_atoms: 1e8,
+      tip_height: coins.height,
+      refund_height: refundHeight,
+      tx_expiry_height: refundHeight + 5e3,
+      utxo: coin
+    });
+    if (secrets !== activeSecrets || network !== "mainnet") return;
+    const record = {
+      role: "taker",
+      orderId: order.id,
+      orderAddress: order.orderAddress,
+      secretHash: order.secretHash,
+      makerCateClaimKey: order.makerCateClaimKey,
+      cateRefundKey: prepared.taker_refund_key_hex,
+      refundHeight,
+      fundingHex: prepared.funding_hex,
+      fundingTxid: prepared.funding_txid,
+      refundHex: prepared.refund_hex,
+      refundTxid: prepared.refund_txid,
+      lockAddress: prepared.lock_address,
+      lockScriptHex: prepared.lock_script_hex,
+      redeemScriptHex: prepared.redeem_script_hex,
+      fundingHeight: coins.height
+    };
+    if (!await saveSwapRecord(record)) return;
+    $2("trade-prepare").hidden = true;
+    $2("trade-accept").hidden = false;
+    notice("Encrypted lock and refund backup saved. Check its downloaded file, then accept and fund.");
+  }));
+  $2("trade-accept").addEventListener("click", (event) => run(event.currentTarget, async () => {
+    const record = swapRecords().find((item) => item.role === "taker" && item.orderAddress === tradeOffer?.orderAddress);
+    if (!record) throw new Error("No saved refund record for this offer.");
+    await acceptAndFundSwap(record);
+  }));
+  $2("trade-post").addEventListener("click", (event) => run(event.currentTarget, async () => {
+    if (!secrets || network !== "mainnet" || !solanaEnabled || !solanaBackupReady) throw new Error("Back up and enable the Mainnet Solana wallet first.");
+    const activeSecrets = secrets;
+    const orderId = randomHex(), swapSecretHex = randomHex();
+    const orderAddress = await mainnetOrderAddress(activeSecrets.solanaSeed, orderId);
+    const now = Math.floor(Date.now() / 1e3);
+    const record = {
+      role: "maker",
+      orderId,
+      orderAddress,
+      swapSecretHex,
+      expiry: now + 2 * 60 * 60 + 60,
+      tokenRefundTime: now + 8 * 60 * 60 + 16 * 60,
+      secretHash: await sha256Hex(swapSecretHex),
+      makerCateClaimKey: catePublicKey(activeSecrets.cateKey)
+    };
+    if (!confirm("Offer 100 Catecoin for 1 CATE on Mainnet? The tokens will be held by the swap program until settlement or recovery.")) return;
+    if (secrets !== activeSecrets || !await saveSwapRecord(record)) return;
+    const posted = await postMainnetSwap(
+      secrets.solanaSeed,
+      record.makerCateClaimKey,
+      record.secretHash,
+      orderId,
+      record.expiry,
+      record.tokenRefundTime
+    );
+    $2("trade-order").value = posted.orderAddress;
+    notice(`Offer finalized. Share this order address with a counterparty: ${posted.orderAddress}`);
+  }));
   $2("cate-network").addEventListener("change", (event) => run(event.currentTarget, async () => {
     const selectedNetwork = $2("cate-network").value;
     if (!CATE_NETWORKS[selectedNetwork]) throw new Error("Unknown network.");
@@ -22825,6 +23633,7 @@ Destination: ${transaction.shielded_address}`);
     network = selectedNetwork;
     addresses = selectedAddresses;
     clearTradeResult();
+    updateSolanaVisibility();
     try {
       shieldAddress = await runIronwood("address", { network, shield_seed_hex: secrets.shieldSeed });
     } catch {
@@ -22994,7 +23803,7 @@ ${wif}`;
       for (const [id, field] of [["trade-order", "orderAddress"], ["trade-program", "programId"], ["trade-mint", "mint"]]) {
         if (typeof saved.localTradeConfig?.[field] === "string") $2(id).value = saved.localTradeConfig[field];
       }
-      $2("trade-solana-network").value = saved.localTradeConfig?.solanaNetwork === "local" ? "local" : "devnet";
+      $2("trade-solana-network").value = "mainnet";
       updateTradeNetwork();
       idleLock.configure(minutes);
       view(vault ? "locked" : "setup");
