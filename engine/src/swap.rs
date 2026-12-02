@@ -20,7 +20,7 @@ use zcash_script::script::Code;
 
 const FEE: u64 = 10_000;
 const MIN_SWAP_ATOMS: u64 = 1_000_000;
-const MAX_SWAP_ATOMS: u64 = 1_000_000_000_000;
+const MAX_SWAP_ATOMS: u64 = 20_000_000_000_000;
 
 fn valid_swap_amount(atoms: u64) -> bool {
     (MIN_SWAP_ATOMS..=MAX_SWAP_ATOMS).contains(&atoms)
@@ -322,8 +322,8 @@ mod tests {
     use super::valid_swap_amount;
 
     #[test]
-    fn the_signer_accepts_the_million_catecoin_offer_limit() {
-        assert!(valid_swap_amount(1_000_000_000_000));
-        assert!(!valid_swap_amount(1_000_000_000_001));
+    fn the_signer_accepts_the_twenty_million_catecoin_offer_limit() {
+        assert!(valid_swap_amount(20_000_000_000_000));
+        assert!(!valid_swap_amount(20_000_000_000_001));
     }
 }
