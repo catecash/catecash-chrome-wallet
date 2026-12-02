@@ -38,5 +38,17 @@ test('browser WebAssembly signs Catecash testnet and rejects cross-network desti
   assert.equal(result.network, 'testnet');
   assert.equal(result.source_address, testnetAddress);
   assert.throws(() => sign({ ...request, destination: source }), /selected network/);
-  assert.throws(() => sign({ ...request, network: 'mainnet' }), /devnet and testnet/);
+  assert.throws(() => sign({ ...request, network: 'mainnet' }), /selected network/);
+});
+
+test('browser WebAssembly builds a transparent Mainnet transaction', async () => {
+  const sign = await createSigner(wasm);
+  const mainnetAddress = (await addressAndWif(key, 'mainnet')).address;
+  const request = { network: 'mainnet', secret_hex, destination: mainnetAddress, amount: '500000', tip_height: 26964,
+    utxos: [{ txid: '02'.repeat(32), index: 0, value: '1000000', script_hex, height: 1, coinbase: false }] };
+  const result = sign(request);
+  assert.equal(result.network, 'mainnet');
+  assert.equal(result.source_address, mainnetAddress);
+  assert.match(result.raw_hex, /^[0-9a-f]+$/);
+  assert.throws(() => sign({ ...request, destination: source }), /selected network/);
 });

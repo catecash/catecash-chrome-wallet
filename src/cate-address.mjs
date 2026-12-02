@@ -3,7 +3,7 @@ import { publicKeyFromSecret, hash160, validSecret } from './cate-keylib.mjs';
 export const networks = Object.freeze({
   devnet: { name: 'DEVNET', address: [0x1f, 0xc0], wif: 0xf0, notice: 'Development network · provisional address format' },
   testnet: { name: 'TESTNET', address: [0x07, 0x84], wif: 0xd3, notice: 'Test network · private rehearsal format' },
-  mainnet: { name: 'MAINNET CANDIDATE', address: [0x06, 0x84], wif: 0xd2, notice: 'Mainnet candidate · no public launch verified' },
+  mainnet: { name: 'MAINNET', address: [0x06, 0x84], wif: 0xd2, notice: 'Public Catecash network' },
 });
 
 const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';

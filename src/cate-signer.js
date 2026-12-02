@@ -1,3 +1,5 @@
+import { CATE_NETWORKS } from './networks.js';
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 let signerPromise;
@@ -6,7 +8,7 @@ export async function createSigner(bytes) {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const { memory, alloc, dealloc, sign_json: signJson } = instance.exports;
   return request => {
-    if (!['devnet', 'testnet'].includes(request?.network)) throw new Error('CATE sending supports devnet and testnet.');
+    if (!Object.hasOwn(CATE_NETWORKS, request?.network)) throw new Error('Unknown Catecash network.');
     const input = encoder.encode(JSON.stringify({
       ...request,
       entropy_hex: Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('')

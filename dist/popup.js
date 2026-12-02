@@ -1268,7 +1268,7 @@
   var networks = Object.freeze({
     devnet: { name: "DEVNET", address: [31, 192], wif: 240, notice: "Development network \xB7 provisional address format" },
     testnet: { name: "TESTNET", address: [7, 132], wif: 211, notice: "Test network \xB7 private rehearsal format" },
-    mainnet: { name: "MAINNET CANDIDATE", address: [6, 132], wif: 210, notice: "Mainnet candidate \xB7 no public launch verified" }
+    mainnet: { name: "MAINNET", address: [6, 132], wif: 210, notice: "Public Catecash network" }
   });
   var alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
   function base58(bytes) {
@@ -1409,9 +1409,9 @@
 
   // src/networks.js
   var CATE_NETWORKS = Object.freeze({
-    mainnet: { label: "Mainnet candidate", chain: "catecash-mainnet", genesis: "050bf7476db81684aeb38337fc931bd8bc4480fde43fb0a14fef172f85c5c323", explorer: "https://scan.catecash.com" },
-    testnet: { label: "Testnet", chain: "catecash-testnet", genesis: "15999c77e978a180c2f3fe2ec8478f8123e5c923f20bedaaf1b156fc38c4dda2", explorer: "https://scan-testnet.catecash.com" },
-    devnet: { label: "Devnet", chain: "catecash-devnet", genesis: "6b9c4d783359202111571c123309b2c0511d1bf9036f74dee4921f04e1f0a9cf", explorer: "https://scan-devnet.catecash.com" }
+    mainnet: { label: "Mainnet", chain: "catecash-mainnet", genesis: "050bf7476db81684aeb38337fc931bd8bc4480fde43fb0a14fef172f85c5c323", explorer: "https://scan.catecash.com", gateway: "https://wallet.catecash.com" },
+    testnet: { label: "Testnet", chain: "catecash-testnet", genesis: "15999c77e978a180c2f3fe2ec8478f8123e5c923f20bedaaf1b156fc38c4dda2", explorer: "https://scan-testnet.catecash.com", gateway: "https://plugin-wallet-test.catecash.com" },
+    devnet: { label: "Devnet", chain: "catecash-devnet", genesis: "6b9c4d783359202111571c123309b2c0511d1bf9036f74dee4921f04e1f0a9cf", explorer: "https://scan-devnet.catecash.com", gateway: "http://127.0.0.1:34777" }
   });
   function formatUnits(raw, places) {
     if (!/^(0|[1-9]\d*)$/.test(String(raw))) throw new Error("Invalid balance from network.");
@@ -1443,7 +1443,7 @@
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const { memory, alloc, dealloc, sign_json: signJson } = instance.exports;
     return (request) => {
-      if (!["devnet", "testnet"].includes(request?.network)) throw new Error("CATE sending supports devnet and testnet.");
+      if (!Object.hasOwn(CATE_NETWORKS, request?.network)) throw new Error("Unknown Catecash network.");
       const input = encoder2.encode(JSON.stringify({
         ...request,
         entropy_hex: Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("")
@@ -1482,19 +1482,12 @@
   }
 
   // src/cate-gateway.js
-  var URLS = {
-    devnet: "http://127.0.0.1:34777",
-    testnet: "https://plugin-wallet-test.catecash.com"
-  };
-  function gatewayUrl(network2) {
-    const url = URLS[network2];
-    if (!url) throw new Error("CATE sending supports devnet and testnet.");
-    return url;
+  function gatewayNetwork(network2) {
+    if (!Object.hasOwn(CATE_NETWORKS, network2)) throw new Error("Unknown Catecash network.");
+    return CATE_NETWORKS[network2];
   }
-  function assertNetwork(data, network2) {
-    const expected = CATE_NETWORKS[network2];
-    if (!["devnet", "testnet"].includes(network2)) throw new Error("CATE sending supports devnet and testnet.");
-    if (data?.chain !== expected.chain || data?.genesis !== expected.genesis || !Number.isSafeInteger(data.height)) throw new Error("Gateway has the wrong Catecash chain.");
+  function assertNetwork(data, expected) {
+    if (data?.chain !== expected.chain || data?.genesis !== expected.genesis || !Number.isSafeInteger(data.height) || data.height < 1) throw new Error("Gateway has the wrong Catecash chain.");
     return data;
   }
   async function json(response) {
@@ -1502,26 +1495,25 @@
     return response.json();
   }
   async function spendableUtxos(network2, address) {
-    const url = gatewayUrl(network2);
+    const expected = gatewayNetwork(network2);
+    const url = expected.gateway;
     const [status, data] = await Promise.all([
       fetch(url + "/status").then(json),
       fetch(url + "/utxos/" + encodeURIComponent(address)).then(json)
     ]);
-    assertNetwork(status, network2);
-    assertNetwork(data, network2);
+    assertNetwork(status, expected);
+    assertNetwork(data, expected);
     if (data.address !== address || !Array.isArray(data.utxos) || Math.abs(status.height - data.height) > 2) throw new Error("Gateway returned inconsistent UTXOs.");
     return data;
   }
   async function broadcastCate(network2, rawHex) {
-    const url = gatewayUrl(network2);
-    const expected = CATE_NETWORKS[network2];
-    if (!["devnet", "testnet"].includes(network2)) throw new Error("CATE sending supports devnet and testnet.");
-    const result = await json(await fetch(url + "/broadcast", {
+    const expected = gatewayNetwork(network2);
+    const result = await json(await fetch(expected.gateway + "/broadcast", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ raw_hex: rawHex, chain: expected.chain, genesis: expected.genesis })
     }));
-    assertNetwork(result, network2);
+    assertNetwork(result, expected);
     if (!/^[0-9a-fA-F]{64}$/.test(result.txid)) throw new Error("Gateway returned an invalid transaction ID.");
     return result.txid;
   }
@@ -1587,8 +1579,6 @@
     $2("cate-row-network").textContent = CATE_NETWORKS[network].label;
   }
   function updateSendForm() {
-    $2("cate-send-form").hidden = network === "mainnet";
-    $2("send-disabled").hidden = network !== "mainnet";
     $2("send-network-note").textContent = "Catecash " + CATE_NETWORKS[network].label + " \xB7 transparent";
   }
   function updateReceive() {
@@ -1757,7 +1747,7 @@
   $2("cate-send-form").addEventListener("submit", (event) => {
     event.preventDefault();
     run(event.submitter, async () => {
-      if (!secrets || network === "mainnet") throw new Error("Select Catecash devnet or testnet and unlock the wallet.");
+      if (!secrets) throw new Error("Unlock the wallet before sending.");
       const sendNetwork = network, sourceAddress = addresses.cateAddress, secretHex = secrets.cateKey;
       const to = $2("cate-send-to").value.trim();
       const amount = cateAtoms($2("cate-send-amount").value.trim());

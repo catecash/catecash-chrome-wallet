@@ -1,7 +1,7 @@
 export const CATE_NETWORKS = Object.freeze({
-  mainnet: { label: 'Mainnet candidate', chain: 'catecash-mainnet', genesis: '050bf7476db81684aeb38337fc931bd8bc4480fde43fb0a14fef172f85c5c323', explorer: 'https://scan.catecash.com' },
-  testnet: { label: 'Testnet', chain: 'catecash-testnet', genesis: '15999c77e978a180c2f3fe2ec8478f8123e5c923f20bedaaf1b156fc38c4dda2', explorer: 'https://scan-testnet.catecash.com' },
-  devnet: { label: 'Devnet', chain: 'catecash-devnet', genesis: '6b9c4d783359202111571c123309b2c0511d1bf9036f74dee4921f04e1f0a9cf', explorer: 'https://scan-devnet.catecash.com' }
+  mainnet: { label: 'Mainnet', chain: 'catecash-mainnet', genesis: '050bf7476db81684aeb38337fc931bd8bc4480fde43fb0a14fef172f85c5c323', explorer: 'https://scan.catecash.com', gateway: 'https://wallet.catecash.com' },
+  testnet: { label: 'Testnet', chain: 'catecash-testnet', genesis: '15999c77e978a180c2f3fe2ec8478f8123e5c923f20bedaaf1b156fc38c4dda2', explorer: 'https://scan-testnet.catecash.com', gateway: 'https://plugin-wallet-test.catecash.com' },
+  devnet: { label: 'Devnet', chain: 'catecash-devnet', genesis: '6b9c4d783359202111571c123309b2c0511d1bf9036f74dee4921f04e1f0a9cf', explorer: 'https://scan-devnet.catecash.com', gateway: 'http://127.0.0.1:34777' }
 });
 export function formatUnits(raw, places) {
   if (!/^(0|[1-9]\d*)$/.test(String(raw))) throw new Error('Invalid balance from network.');

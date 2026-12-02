@@ -37,8 +37,6 @@ function updateDetail() {
   $('cate-row-network').textContent = CATE_NETWORKS[network].label;
 }
 function updateSendForm() {
-  $('cate-send-form').hidden = network === 'mainnet';
-  $('send-disabled').hidden = network !== 'mainnet';
   $('send-network-note').textContent = 'Catecash ' + CATE_NETWORKS[network].label + ' · transparent';
 }
 function updateReceive() {
@@ -131,7 +129,7 @@ function cateAtoms(text) {
   return atoms.toString();
 }
 $('cate-send-form').addEventListener('submit', event => { event.preventDefault(); run(event.submitter, async () => {
-  if (!secrets || network === 'mainnet') throw new Error('Select Catecash devnet or testnet and unlock the wallet.');
+  if (!secrets) throw new Error('Unlock the wallet before sending.');
   const sendNetwork = network, sourceAddress = addresses.cateAddress, secretHex = secrets.cateKey;
   const to = $('cate-send-to').value.trim(); const amount = cateAtoms($('cate-send-amount').value.trim());
   const data = await spendableUtxos(sendNetwork, sourceAddress);

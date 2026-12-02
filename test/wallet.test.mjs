@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { encryptVault, decryptVault } from '../src/vault.js';
 import { createAccounts, accountAddresses, cateWif } from '../src/accounts.js';
 import { cateBalance, formatUnits, CATE_NETWORKS } from '../src/networks.js';
+import { broadcastCate, spendableUtxos } from '../src/cate-gateway.js';
 const secrets = { cateKey: '00'.repeat(31) + '01' };
 
 test('new wallets contain only a Catecash key and legacy backups remain readable', async () => {
@@ -39,4 +40,31 @@ test('Catecash balance lookup checks chain identity and preserves atomic precisi
   assert.equal(formatUnits(await cateBalance('testnet', address, fetchOk), 8), '90071992.54740993');
   const wrongChain = async () => ({ ok: true, json: async () => ({ chain: 'catecash-mainnet', genesisHash: network.genesis }) });
   await assert.rejects(cateBalance('testnet', address, wrongChain), /identity/);
+});
+
+test('Mainnet sends use the hosted gateway and validate its chain identity', async ({ mock }) => {
+  const address = (await accountAddresses(secrets, 'mainnet')).cateAddress;
+  const { chain, genesis } = CATE_NETWORKS.mainnet;
+  const identity = { chain, genesis, height: 26964 };
+  const txid = '02'.repeat(32);
+  const raw = '00'.repeat(10);
+  let responseChain = chain;
+
+  mock.method(globalThis, 'fetch', async (url, options) => {
+    const endpoint = new URL(url);
+    assert.equal(endpoint.origin, 'https://wallet.catecash.com');
+    let data = { ...identity, chain: responseChain };
+    if (endpoint.pathname === '/utxos/' + address) data = { ...data, address, utxos: [] };
+    else if (endpoint.pathname === '/broadcast') {
+      assert.equal(options.method, 'POST');
+      assert.deepEqual(JSON.parse(options.body), { raw_hex: raw, chain, genesis });
+      data = { ...data, txid };
+    } else assert.equal(endpoint.pathname, '/status');
+    return new Response(JSON.stringify(data));
+  });
+
+  assert.deepEqual((await spendableUtxos('mainnet', address)).utxos, []);
+  assert.equal(await broadcastCate('mainnet', raw), txid);
+  responseChain = 'catecash-testnet';
+  await assert.rejects(spendableUtxos('mainnet', address), /wrong Catecash chain/);
 });
