@@ -72,3 +72,17 @@ test('DevNet CATE-20 sends use an exact zero-value transfer carrier and regular 
   assert.throws(() => sign({ ...request, utxos: [{ ...utxo, coinbase: true }] }), /mining rewards/);
   assert.throws(() => sign({ ...request, token: { ticker: 'ctest', nonce: '18446744073709551616' } }), /nonce/);
 });
+
+
+test('CATE-20 signing fails closed on Mainnet and Testnet', async () => {
+  const sign = await createSigner(wasm);
+  for (const network of ['mainnet', 'testnet']) {
+    const recipientKey = new Uint8Array(32);
+    recipientKey[31] = 2;
+    const destination = (await addressAndWif(recipientKey, network)).address;
+    const utxo = { txid: '02'.repeat(32), index: 0, value: '1000000', script_hex, height: 1, coinbase: false };
+    const request = { network, secret_hex, destination, amount: '250', tip_height: 30900, utxos: [utxo] };
+    assert.equal(sign(request).network, network);
+    assert.throws(() => sign({ ...request, token: { ticker: 'ctest', nonce: '7' } }), /DevNet indexer/);
+  }
+});
