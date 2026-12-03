@@ -24,9 +24,21 @@ function navigate(screen) {
   $('header-title').textContent = titles[screen];
   $('header-subtitle').textContent = screen === 'asset' ? CATE_NETWORKS[network].label : 'Wallet 1';
   $('back').hidden = screen === 'home';
-  document.querySelectorAll('.bottom-nav [data-screen]').forEach(button => button.classList.toggle('selected', button.dataset.screen === screen));
+  const tab = { asset: 'home', review: 'send' }[screen] ?? screen;
+  document.querySelectorAll('.bottom-nav [data-screen]').forEach(button => {
+    const selected = button.dataset.screen === tab;
+    button.classList.toggle('selected', selected);
+    if (selected) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
   notice('');
-  $('wallet').scrollIntoView({ block: 'start' });
+  const panel = $('screen-' + screen);
+  panel.scrollTop = 0;
+  const title = panel.querySelector('h1');
+  if (title) {
+    title.tabIndex = -1;
+    title.focus({ preventScroll: true });
+  }
 }
 async function run(button, action) { button.disabled = true; try { await action(); } catch (error) { notice(error?.message || 'Something went wrong.', true); } finally { button.disabled = false; } }
 function updateDetail() {
