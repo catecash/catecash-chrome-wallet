@@ -52,3 +52,23 @@ test('browser WebAssembly builds a transparent Mainnet transaction', async () =>
   assert.match(result.raw_hex, /^[0-9a-f]+$/);
   assert.throws(() => sign({ ...request, destination: source }), /selected network/);
 });
+
+test('DevNet CATE-20 sends use an exact zero-value transfer carrier and regular fee inputs', async () => {
+  const sign = await createSigner(wasm);
+  const recipientKey = new Uint8Array(32);
+  recipientKey[31] = 2;
+  const destination = (await addressAndWif(recipientKey, 'devnet')).address;
+  const utxo = { txid: '02'.repeat(32), index: 0, value: '1000000', script_hex, height: 1, coinbase: false };
+  const request = { network: 'devnet', secret_hex, destination, amount: '250', tip_height: 30900,
+    utxos: [utxo], token: { ticker: 'ctest', nonce: '7' } };
+  // Golden vector from catecash-token's v1 carrier encoder.
+  const record = '4341543201036374657374000000000000000000000000000000000000fa000000000000000706afd46bcdfd22ef94ac122aa11f241244a37ecc';
+  const built = sign(request);
+  assert.ok(built.raw_hex.includes('00'.repeat(8) + '3c6a3a' + record));
+  assert.match(built.txid, /^[a-f0-9]{64}$/);
+  assert.equal(built.amount, '250');
+  assert.equal(BigInt(built.fee) + BigInt(built.change), 1000000n);
+  assert.throws(() => sign({ ...request, destination: source }), /differ/);
+  assert.throws(() => sign({ ...request, utxos: [{ ...utxo, coinbase: true }] }), /mining rewards/);
+  assert.throws(() => sign({ ...request, token: { ticker: 'ctest', nonce: '18446744073709551616' } }), /nonce/);
+});

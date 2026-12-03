@@ -71,9 +71,16 @@ pub struct SpendRequest {
     pub secret_hex: String,
     pub destination: String,
     pub amount: String,
+    pub token: Option<TokenTransfer>,
     pub tip_height: u32,
     pub entropy_hex: String,
     pub utxos: Vec<Utxo>,
+}
+
+#[derive(Deserialize)]
+pub struct TokenTransfer {
+    pub ticker: String,
+    pub nonce: String,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +97,7 @@ pub struct Utxo {
 pub struct SpendResult {
     pub network: String,
     pub raw_hex: String,
+    pub txid: String,
     pub fee: String,
     pub amount: String,
     pub change: String,
@@ -133,15 +141,18 @@ fn zat(value: u64) -> Result<Zatoshis, String> {
     Zatoshis::from_u64(value).map_err(|_| "amount exceeds Catecash money range".into())
 }
 
-fn fee_for(inputs: usize, target: BlockHeight, network: CateNetwork) -> Result<u64, String> {
-    // Both outputs are P2PKH. The 34-byte size includes the 8-byte amount
-    // and CompactSize-prefixed script, matching the upstream builder.
+fn fee_for(
+    inputs: usize,
+    recipient_output_size: usize,
+    target: BlockHeight,
+    network: CateNetwork,
+) -> Result<u64, String> {
     zip317::FeeRule::standard()
         .fee_required(
             &network,
             target,
             std::iter::repeat_n(InputSize::STANDARD_P2PKH, inputs),
-            [34usize, 34usize],
+            [recipient_output_size, 34usize],
             0,
             0,
             0,
@@ -149,6 +160,40 @@ fn fee_for(inputs: usize, target: BlockHeight, network: CateNetwork) -> Result<u
         )
         .map(|fee| fee.into_u64())
         .map_err(|_| "fee calculation failed".into())
+}
+
+fn token_payload(
+    token: &TokenTransfer,
+    amount: &str,
+    destination: &TransparentAddress,
+) -> Result<[u8; 58], String> {
+    let ticker = token.ticker.as_bytes();
+    if ticker.is_empty()
+        || ticker.len() > 8
+        || !ticker
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        return Err("invalid CATE-20 ticker".into());
+    }
+    let TransparentAddress::PublicKeyHash(recipient) = destination else {
+        return Err("token recipient must be a P2PKH address".into());
+    };
+    let units = amount.parse::<u128>().map_err(|_| "invalid token amount")?;
+    if units == 0 {
+        return Err("token amount must be positive".into());
+    }
+    let nonce = token
+        .nonce
+        .parse::<u64>()
+        .map_err(|_| "invalid token nonce")?;
+    let mut payload = [0u8; 58];
+    payload[..6].copy_from_slice(b"CAT2\x01\x03");
+    payload[6..6 + ticker.len()].copy_from_slice(ticker);
+    payload[14..30].copy_from_slice(&units.to_be_bytes());
+    payload[30..38].copy_from_slice(&nonce.to_be_bytes());
+    payload[38..].copy_from_slice(recipient);
+    Ok(payload)
 }
 
 pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
@@ -159,14 +204,6 @@ pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
     let target_height = request.tip_height + 1;
     let target = BlockHeight::from_u32(target_height);
     let expiry_height = target_height.saturating_add(120);
-    let amount: u64 = request
-        .amount
-        .parse()
-        .map_err(|_| "invalid atomic amount")?;
-    if amount == 0 {
-        return Err("amount must be positive".into());
-    }
-    zat(amount)?;
     let entropy: [u8; 32] = hex::decode(&request.entropy_hex)
         .map_err(|_| "invalid entropy encoding")?
         .try_into()
@@ -176,6 +213,32 @@ pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
     let source = TransparentAddress::from_pubkey(&public);
     let source_address = encode_address(&source, network)?;
     let destination = decode_address(&request.destination, network)?;
+    let payload = request
+        .token
+        .as_ref()
+        .map(|token| token_payload(token, &request.amount, &destination))
+        .transpose()?;
+    let amount: u64 = if payload.is_some() {
+        if !matches!(network, CateNetwork::Devnet) {
+            return Err("CATE-20 transfers use the DevNet indexer".into());
+        }
+        if source == destination {
+            return Err("token recipient must differ from the sender".into());
+        }
+        0
+    } else {
+        let amount = request
+            .amount
+            .parse()
+            .map_err(|_| "invalid atomic amount")?;
+        if amount == 0 {
+            return Err("amount must be positive".into());
+        }
+        zat(amount)?;
+        amount
+    };
+    // P2PKH is 34 bytes. OP_RETURN uses 11 bytes plus its direct-push payload.
+    let recipient_output_size = payload.as_ref().map_or(34, |bytes| bytes.len() + 11);
     let source_script: zcash_transparent::address::Script = source.script().into();
     if request.utxos.is_empty() || request.utxos.len() > MAX_INPUTS {
         return Err("expected 1 to 20 UTXOs".into());
@@ -183,6 +246,9 @@ pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
     let mut coins = Vec::with_capacity(request.utxos.len());
     let mut seen = std::collections::HashSet::new();
     for utxo in request.utxos {
+        if payload.is_some() && utxo.coinbase {
+            return Err("mining rewards cannot fund a transparent token transfer".into());
+        }
         if utxo.height > request.tip_height
             || request.tip_height - utxo.height + 1
                 < if utxo.coinbase {
@@ -221,7 +287,7 @@ pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
         };
         total = total.checked_add(coin.1).ok_or("UTXO sum overflow")?;
         selected.push(coin);
-        let fee = fee_for(selected.len(), target, network)?;
+        let fee = fee_for(selected.len(), recipient_output_size, target, network)?;
         let required = amount.checked_add(fee).ok_or("amount plus fee overflow")?;
         if total
             >= required
@@ -230,7 +296,7 @@ pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
         {
             break (fee, total - required);
         }
-        if total == required {
+        if payload.is_none() && total == required {
             break (fee, 0);
         }
     };
@@ -257,9 +323,15 @@ pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
             )
             .map_err(|e| format!("invalid UTXO: {e:?}"))?;
     }
-    builder
-        .add_transparent_output(&destination, zat(amount)?)
-        .map_err(|e| format!("invalid recipient output: {e:?}"))?;
+    if let Some(payload) = payload {
+        builder
+            .add_transparent_null_data_output::<()>(&payload)
+            .map_err(|e| format!("invalid token output: {e:?}"))?;
+    } else {
+        builder
+            .add_transparent_output(&destination, zat(amount)?)
+            .map_err(|e| format!("invalid recipient output: {e:?}"))?;
+    }
     if change > 0 {
         builder
             .add_transparent_output(&source, zat(change)?)
@@ -285,8 +357,13 @@ pub fn build_send(request: SpendRequest) -> Result<SpendResult, String> {
     Ok(SpendResult {
         network: network.label().into(),
         raw_hex: hex::encode(raw),
+        txid: result.transaction().txid().to_string(),
         fee: fee.to_string(),
-        amount: amount.to_string(),
+        amount: if request.token.is_some() {
+            request.amount
+        } else {
+            amount.to_string()
+        },
         change: change.to_string(),
         source_address,
         destination: request.destination,
@@ -392,6 +469,7 @@ mod tests {
             secret_hex: format!("{:0>64}", "1"),
             destination: addr.clone(),
             amount: "500000".into(),
+            token: None,
             tip_height: 300,
             entropy_hex: "01".repeat(32),
             utxos: vec![Utxo {
@@ -432,6 +510,7 @@ mod tests {
             secret_hex,
             destination: addr.clone(),
             amount: "10000000".into(),
+            token: None,
             tip_height: 300,
             entropy_hex: "02".repeat(32),
             utxos: vec![Utxo {

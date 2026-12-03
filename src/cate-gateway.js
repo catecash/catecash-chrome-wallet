@@ -8,8 +8,16 @@ function assertNetwork(data, expected) {
   return data;
 }
 async function json(response) {
-  if (!response.ok) throw new Error('Catecash gateway is unavailable.');
+  if (!response.ok) {
+    const error = new Error(response.status === 422 ? 'The Catecash node rejected the transaction.' : 'Catecash gateway is unavailable.');
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
+}
+export async function gatewayStatus(network) {
+  const expected = gatewayNetwork(network);
+  return assertNetwork(await json(await fetch(expected.gateway + '/status', { cache: 'no-store' })), expected);
 }
 export async function spendableUtxos(network, address) {
   const expected = gatewayNetwork(network);

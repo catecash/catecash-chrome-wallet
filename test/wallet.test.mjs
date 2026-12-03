@@ -4,6 +4,7 @@ import { encryptVault, decryptVault } from '../src/vault.js';
 import { createAccounts, accountAddresses, cateWif } from '../src/accounts.js';
 import { cateBalance, formatUnits, CATE_NETWORKS } from '../src/networks.js';
 import { broadcastCate, spendableUtxos } from '../src/cate-gateway.js';
+import { assertFreshTokenAccount, tokenAccount, tokenAmount } from '../src/cate20.js';
 const secrets = { cateKey: '00'.repeat(31) + '01' };
 
 test('new wallets contain only a Catecash key and legacy backups remain readable', async () => {
@@ -67,4 +68,23 @@ test('Mainnet sends use the hosted gateway and validate its chain identity', asy
   assert.equal(await broadcastCate('mainnet', raw), txid);
   responseChain = 'catecash-testnet';
   await assert.rejects(spendableUtxos('mainnet', address), /wrong Catecash chain/);
+});
+
+test('DevNet token holdings retain exact amounts and reject stale indexes or invalid precision', async () => {
+  const address = (await accountAddresses(secrets, 'devnet')).cateAddress;
+  const holdings = { network: 'devnet', address, scannedHeight: 30900, tip: 30900, nextNonce: '7',
+    tokens: [{ ticker: 'ctest', amount: '900719925474099312', decimals: 2 }] };
+  const fetchAccount = async url => {
+    assert.equal(url, 'https://scan-devnet.catecash.com/api/tokens/' + address);
+    return new Response(JSON.stringify(holdings));
+  };
+  const account = await tokenAccount(address, fetchAccount);
+  assert.equal(tokenAmount('9007199254740993.12', 2), account.tokens[0].amount);
+  assert.equal(tokenAmount('2.5', 2), '250');
+  assert.throws(() => tokenAmount('0.001', 2), /decimal places/);
+  assert.throws(() => tokenAmount('340282366920938463463374607431768211456', 0), /positive amount/);
+  assert.doesNotThrow(() => assertFreshTokenAccount(account, 30902));
+  assert.throws(() => assertFreshTokenAccount(account, 30903), /catching up/);
+  holdings.network = 'mainnet';
+  await assert.rejects(tokenAccount(address, fetchAccount), /invalid DevNet token data/);
 });
