@@ -22,7 +22,7 @@ npm test
 
 The checked-in `engine/pkg/catecash_browser_engine.wasm` can be packaged with `npm run build` without rebuilding Rust. `npm run build:engine` rebuilds it from the patched Catecash crates in `../catecash-zebra/vendor/`. On macOS with Homebrew LLVM, the script selects `/opt/homebrew/opt/llvm/bin/clang`. On other systems set `CC_wasm32_unknown_unknown` to a WASM-capable clang. The Rust build receives its random seed from browser WebCrypto through an explicit input. Its other crates' implicit OS randomness is disabled in the WASM build.
 
-Open `chrome://extensions`, enable Developer mode, choose **Load unpacked**, and select this directory's `dist/`. `dist/` is the generated extension package and is included for direct loading. There are no content scripts, injected providers, dapp connection permissions, analytics, or relay calls.
+Open `chrome://extensions`, enable Developer mode, choose **Load unpacked**, and select this directory's `dist/`. `dist/` is the generated extension package and is included for direct loading. There are no content scripts, injected providers, dapp connection permissions, analytics, or relay calls. The Mainnet Solana account now displays and can transfer the separate CATECASH Token-2022 mint for the planned holder faucet. An internal message-signing helper is available for a future user-approved website sign-in flow; this release does not expose that helper to websites or enable holder claims.
 
 Clicking the toolbar icon opens the wallet in Chrome's side panel by default. In Wallet Settings, **Open wallet in** can switch the toolbar icon to a popup. The selection is stored locally and applies to the next toolbar click.
 

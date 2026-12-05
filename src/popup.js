@@ -60,11 +60,12 @@ async function refreshSolana() {
   const activeSecrets = secrets, cluster = $('solana-network').value;
   const owner = await solanaAddress(activeSecrets.solanaSeed);
   $('solana-address').textContent = owner;
-  $('solana-sol').textContent = 'Loading…'; $('solana-catecoin').textContent = 'Loading…';
+  $('solana-sol').textContent = 'Loading…'; $('solana-catecoin').textContent = 'Loading…'; $('solana-catecash').textContent = 'Loading…';
   const balance = await solanaBalances(activeSecrets.solanaSeed, cluster);
   if (secrets !== activeSecrets || $('solana-network').value !== cluster) return;
   $('solana-sol').textContent = formatUnits(balance.sol.toString(), 9) + ' SOL';
   $('solana-catecoin').textContent = formatUnits(balance.catecoin.toString(), 6) + ' ' + SOLANA_CLUSTERS[cluster].token;
+  $('solana-catecash').textContent = cluster === 'mainnet' ? formatUnits(balance.catecash.toString(), 6) + ' CATECASH' : 'CATECASH · Mainnet only';
 }
 async function run(button, action) { button.disabled = true; try { await action(); } catch (error) { notice(error?.message || 'Something went wrong.', true); } finally { button.disabled = false; } }
 function updateDetail() {
@@ -488,7 +489,12 @@ $('solana-enabled').addEventListener('change', event => run(event.currentTarget,
   solanaEnabled = enabled; updateSolanaVisibility();
   notice(enabled && !solanaBackupReady ? 'Download a new encrypted backup before receiving Solana assets.' : enabled ? 'Solana wallet enabled.' : 'Solana wallet hidden. Its key remains in the encrypted backup.');
 }).finally(() => { event.currentTarget.checked = solanaEnabled; }));
-$('solana-network').addEventListener('change', event => run(event.currentTarget, refreshSolana));
+$('solana-network').addEventListener('change', event => {
+  const catecashOption = $('solana-asset').querySelector('option[value="CATECASH"]');
+  catecashOption.disabled = event.currentTarget.value !== 'mainnet';
+  if (catecashOption.disabled && $('solana-asset').value === 'CATECASH') $('solana-asset').value = 'SOL';
+  run(event.currentTarget, refreshSolana);
+});
 $('solana-copy').addEventListener('click', event => run(event.currentTarget, async () => {
   if (!solanaBackupReady) throw new Error('Download the encrypted backup first.');
   await navigator.clipboard.writeText($('solana-address').textContent);
