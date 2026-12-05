@@ -26,6 +26,11 @@
     "storage",
     "sidePanel"
   ],
+  "content_scripts": [{
+    "matches": ["https://catecash.com/earn/*", "http://127.0.0.1:8081/earn/*"],
+    "js": ["holder-content.js"],
+    "run_at": "document_idle"
+  }],
   "host_permissions": [
     "https://scan.catecash.com/*",
     "https://scan-testnet.catecash.com/*",
