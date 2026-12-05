@@ -61,11 +61,15 @@ function chooseSendAsset(asset) {
   $('send-cate-network').hidden = asset !== 'cate';
   $('cate-send-form').hidden = asset !== 'cate';
   $('cate20-panel').hidden = asset !== 'tokens' || network !== 'devnet';
-  $('solana-send-panel').hidden = asset !== 'SOL' && asset !== 'Catecoin';
+  $('solana-send-panel').hidden = asset !== 'SOL' && asset !== 'Catecoin' && asset !== 'CATECASH';
   if (!$('solana-send-panel').hidden) {
     $('solana-asset').value = asset;
     $('solana-send-title').textContent = 'Send ' + asset;
   }
+}
+function updateSolanaAssetChoice() {
+  $('send-holder-choice').hidden = solanaCluster !== 'mainnet';
+  if (solanaCluster !== 'mainnet' && sendAsset === 'CATECASH') chooseSendAsset(undefined);
 }
 function captureSendContext() {
   const wallet = secrets;
@@ -197,7 +201,7 @@ document.querySelectorAll('[data-screen]').forEach(button => button.addEventList
 document.querySelectorAll('[data-send-choice]').forEach(button => button.addEventListener('click', () => {
   const asset = button.dataset.sendChoice;
   chooseSendAsset(asset);
-  if (asset === 'SOL' || asset === 'Catecoin') void refreshSolanaBalances();
+  if (asset === 'SOL' || asset === 'Catecoin' || asset === 'CATECASH') void refreshSolanaBalances();
   $('change-send-asset').focus();
 }));
 $('change-send-asset').addEventListener('click', () => {
@@ -322,7 +326,7 @@ async function refreshSolanaBalances() {
   try {
     const result = await solanaBalances(cluster, owner);
     if (solanaOwner === owner && solanaCluster === cluster) {
-      status.textContent = `${formatUnits(result.SOL, 9)} SOL · ${formatUnits(result.Catecoin, 6)} Catecoin`;
+      status.textContent = `${formatUnits(result.SOL, 9)} SOL · ${formatUnits(result.Catecoin, 6)} Catecoin · ${formatUnits(result.CATECASH, 6)} CATECASH`;
     }
   } catch {
     if (solanaOwner === owner && solanaCluster === cluster) status.textContent = 'Solana balances unavailable.';
@@ -331,6 +335,7 @@ async function refreshSolanaBalances() {
 
 $('solana-network').addEventListener('change', event => run(event.currentTarget, async () => {
   solanaCluster = event.currentTarget.value;
+  updateSolanaAssetChoice();
   await chrome.storage.local.set({ solanaCluster });
   await refreshSolanaBalances();
 }));
@@ -378,5 +383,6 @@ $('show-keys').addEventListener('click', event => run(event.currentTarget, async
 (async () => { try {
   const saved = await chrome.storage.local.get(['vault', 'cateNetwork', 'solanaCluster']); vault = saved.vault ?? null;
   if (Object.hasOwn(SOLANA_NETWORKS, saved.solanaCluster)) solanaCluster = saved.solanaCluster;
+  updateSolanaAssetChoice();
   network = CATE_NETWORKS[saved.cateNetwork] ? saved.cateNetwork : 'testnet'; view(vault ? 'locked' : 'setup');
 } catch { notice('Browser storage is unavailable.', true); view('setup'); } })();

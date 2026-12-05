@@ -18,13 +18,14 @@
     <button class="asset-row" type="button" data-send-choice="cate"><span class="coin cate" aria-hidden="true">C</span><span class="asset-name"><strong>CATE</strong><small>Selected Catecash network</small></span><span class="chevron" aria-hidden="true">›</span></button>
     <button id="send-token-choice" class="asset-row" type="button" data-send-choice="tokens" hidden><span class="coin cate" aria-hidden="true">C</span><span class="asset-name"><strong>CATE-20 tokens</strong><small>Catecash DevNet</small></span><span class="chevron" aria-hidden="true">›</span></button>
     <button class="asset-row" type="button" data-send-choice="Catecoin"><span class="coin cate" aria-hidden="true">C</span><span class="asset-name"><strong>Catecoin</strong><small>Solana</small></span><span class="chevron" aria-hidden="true">›</span></button>
+    <button id="send-holder-choice" class="asset-row" type="button" data-send-choice="CATECASH"><span class="coin cate" aria-hidden="true">C</span><span class="asset-name"><strong>CATECASH</strong><small>Solana mainnet · holder rewards token</small></span><span class="chevron" aria-hidden="true">›</span></button>
     <button class="asset-row" type="button" data-send-choice="SOL"><span class="coin sol-coin" aria-hidden="true">◎</span><span class="asset-name"><strong>SOL</strong><small>Solana</small></span><span class="chevron" aria-hidden="true">›</span></button>
   </div>
 </div>
 <button id="change-send-asset" class="text-button" type="button" hidden>Change asset</button>
 <div id="send-cate-network" class="panel" hidden><strong>Catecash · CATE</strong><p id="send-network-note" class="network-note">Catecash Testnet · transparent</p></div><form id="cate-send-form" class="stack-form panel" hidden><label>Recipient address<input id="cate-send-to" type="text" placeholder="Catecash transparent address" spellcheck="false" required></label><label>Amount in CATE<input id="cate-send-amount" type="text" inputmode="decimal" placeholder="1.0" required></label><button type="submit" class="primary wide">Review send</button></form><section id="cate20-panel" class="panel" hidden><h2>Send CATE-20 token</h2><p id="cate20-status" class="muted" role="status">Loading DevNet tokens…</p><button id="cate20-refresh" type="button" class="secondary wide">Refresh tokens</button><form id="cate20-send-form" class="stack-form" hidden><label>Token<select id="cate20-ticker" required></select></label><label>Recipient address<input id="cate20-recipient" type="text" placeholder="DevNet transparent address" spellcheck="false" required></label><label>Token amount<input id="cate20-amount" type="text" inputmode="decimal" required></label><p class="muted">The network fee is paid from confirmed transparent CATE.</p><button type="submit" class="primary wide">Review token send</button></form></section>
 <section id="solana-send-panel" class="panel" hidden>
-  <h2 id="solana-send-title">Send SOL or Catecoin</h2>
+  <h2 id="solana-send-title">Send a Solana asset</h2>
   <form id="solana-send-form" class="stack-form">
     <label>Solana network<select id="solana-network" required><option value="mainnet">Mainnet</option><option value="devnet">DevNet</option></select></label>
     <input id="solana-asset" type="hidden" value="SOL">
@@ -43,7 +44,7 @@
 <div id="receive-cate-panel">
 <img class="receive-art" src="icons/receive-banner.webp" alt=""><div class="receive-card"><h2>Catecash</h2><p id="receive-network">Catecash Testnet</p><code id="receive-address">—</code><button id="receive-copy" type="button" class="primary wide">Copy address</button></div></div><div id="receive-solana-panel" class="receive-card" hidden>
   <h2>Solana</h2>
-  <p>Use this address for SOL and Catecoin on the Solana network agreed with the sender.</p>
+  <p>Use this address for SOL, Catecoin, and CATECASH on the Solana network agreed with the sender. CATECASH is on mainnet only.</p>
   <code id="solana-receive-address">—</code>
   <button id="solana-receive-copy" type="button" class="primary wide">Copy Solana address</button>
 </div><p class="footer-note">Sending on the wrong network may result in loss of funds.</p></section>

@@ -5073,7 +5073,8 @@
       mint: "2HRmb6QN45SNNG3uxfqSSZS9cHQNu9iLyUUvTMpazm3t"
     }
   });
-  var SOLANA_DECIMALS = Object.freeze({ SOL: 9, Catecoin: 6 });
+  var CATECASH_SOLANA_MINT = "5wZHKNWLCBMoSaM5ZYYCinP1muTQiAS5fzwxeZ2Gpump";
+  var SOLANA_DECIMALS = Object.freeze({ SOL: 9, Catecoin: 6, CATECASH: 6 });
   var MAX_U64 = (1n << 64n) - 1n;
   var CONFIRMED = { commitment: "confirmed" };
   var PARSED = { ...CONFIRMED, encoding: "jsonParsed" };
@@ -5134,12 +5135,12 @@
   function isWallet(account) {
     return account === null || account?.owner === SYSTEM_PROGRAM_ADDRESS2 && account.executable === false && account.space === 0;
   }
-  function tokenBalance(account, mint, owner) {
+  function tokenBalance(account, mint, owner, decimals = 6) {
     if (account === null) return 0n;
     const parsed = account?.data?.parsed;
     const amount = parsed?.info?.tokenAmount?.amount;
-    if (account?.owner !== TOKEN_2022_PROGRAM_ADDRESS || parsed?.type !== "account" || parsed.info.mint !== mint || parsed.info.owner !== owner || parsed.info.state !== "initialized" || parsed.info.tokenAmount?.decimals !== SOLANA_DECIMALS.Catecoin || (typeof amount !== "string" || !/^\d{1,20}$/.test(amount) || BigInt(amount) > MAX_U64)) {
-      throw new Error("Solana RPC returned an unexpected Catecoin account.");
+    if (account?.owner !== TOKEN_2022_PROGRAM_ADDRESS || parsed?.type !== "account" || parsed.info.mint !== mint || parsed.info.owner !== owner || parsed.info.state !== "initialized" || parsed.info.tokenAmount?.decimals !== decimals || (typeof amount !== "string" || !/^\d{1,20}$/.test(amount) || BigInt(amount) > MAX_U64)) {
+      throw new Error("Solana RPC returned an unexpected token account.");
     }
     return BigInt(amount);
   }
@@ -5147,14 +5148,21 @@
     const rpc = await verifiedRpc(cluster, fetchImpl);
     const { mint } = SOLANA_NETWORKS[cluster];
     const ata = await associatedAccount(owner, mint);
-    const [balance, token] = await Promise.all([
+    const holderAta = cluster === "mainnet" ? await associatedAccount(owner, CATECASH_SOLANA_MINT) : null;
+    const [balance, token, holder] = await Promise.all([
       rpc("getBalance", [owner, CONFIRMED]),
-      rpc("getAccountInfo", [ata, PARSED])
+      rpc("getAccountInfo", [ata, PARSED]),
+      holderAta ? rpc("getAccountInfo", [holderAta, PARSED]) : Promise.resolve({ value: null })
     ]);
-    return { SOL: lamports(balance.value), Catecoin: tokenBalance(token.value, mint, owner) };
+    return {
+      SOL: lamports(balance.value),
+      Catecoin: tokenBalance(token.value, mint, owner),
+      CATECASH: holderAta ? tokenBalance(holder.value, CATECASH_SOLANA_MINT, owner) : 0n
+    };
   }
   async function prepareSolanaSend({ cluster, asset, owner, recipient, amount }, fetchImpl = fetch) {
     if (!Object.hasOwn(SOLANA_DECIMALS, asset)) throw new Error("Unknown Solana asset.");
+    if (asset === "CATECASH" && cluster !== "mainnet") throw new Error("CATECASH is available on Solana mainnet only.");
     const units = solanaAmount(amount, SOLANA_DECIMALS[asset]);
     const destination = address(recipient);
     if (destination === owner || await isOffCurveAddress(destination)) throw new Error("Choose a different Solana wallet address.");
@@ -5167,16 +5175,16 @@
     if (asset === "SOL") {
       instructions.push(getTransferSolInstruction({ source: payer, destination, amount: units }));
     } else {
-      const { mint } = SOLANA_NETWORKS[cluster];
+      const mint = asset === "CATECASH" ? CATECASH_SOLANA_MINT : SOLANA_NETWORKS[cluster].mint;
       const [source, ata] = await Promise.all([associatedAccount(owner, mint), associatedAccount(destination, mint)]);
       const [mintResponse, sourceResponse, recipientResponse] = await Promise.all(
         [mint, source, ata].map((key) => rpc("getAccountInfo", [key, PARSED]))
       );
       const mintAccount = mintResponse.value;
-      if (mintAccount?.owner !== TOKEN_2022_PROGRAM_ADDRESS || mintAccount.data?.parsed?.type !== "mint" || mintAccount.data.parsed.info?.decimals !== SOLANA_DECIMALS.Catecoin) {
-        throw new Error("The pinned Catecoin mint is unavailable or has changed.");
+      if (mintAccount?.owner !== TOKEN_2022_PROGRAM_ADDRESS || mintAccount.data?.parsed?.type !== "mint" || mintAccount.data.parsed.info?.decimals !== SOLANA_DECIMALS[asset]) {
+        throw new Error(`The pinned ${asset} mint is unavailable or has changed.`);
       }
-      if (tokenBalance(sourceResponse.value, mint, owner) < units) throw new Error("Insufficient Catecoin balance.");
+      if (tokenBalance(sourceResponse.value, mint, owner) < units) throw new Error(`Insufficient ${asset} balance.`);
       if (recipientResponse.value === null) {
         recipientAta = ata;
         instructions.push(getCreateAssociatedTokenIdempotentInstruction({
@@ -5195,7 +5203,7 @@
         authority: owner,
         mint,
         amount: units,
-        decimals: SOLANA_DECIMALS.Catecoin
+        decimals: SOLANA_DECIMALS[asset]
       }));
     }
     const { value: latest } = await rpc("getLatestBlockhash", [{ commitment: "finalized" }]);
@@ -5335,11 +5343,15 @@
     $2("send-cate-network").hidden = asset !== "cate";
     $2("cate-send-form").hidden = asset !== "cate";
     $2("cate20-panel").hidden = asset !== "tokens" || network !== "devnet";
-    $2("solana-send-panel").hidden = asset !== "SOL" && asset !== "Catecoin";
+    $2("solana-send-panel").hidden = asset !== "SOL" && asset !== "Catecoin" && asset !== "CATECASH";
     if (!$2("solana-send-panel").hidden) {
       $2("solana-asset").value = asset;
       $2("solana-send-title").textContent = "Send " + asset;
     }
+  }
+  function updateSolanaAssetChoice() {
+    $2("send-holder-choice").hidden = solanaCluster !== "mainnet";
+    if (solanaCluster !== "mainnet" && sendAsset === "CATECASH") chooseSendAsset(void 0);
   }
   function captureSendContext() {
     const wallet = secrets;
@@ -5521,7 +5533,7 @@
   document.querySelectorAll("[data-send-choice]").forEach((button) => button.addEventListener("click", () => {
     const asset = button.dataset.sendChoice;
     chooseSendAsset(asset);
-    if (asset === "SOL" || asset === "Catecoin") void refreshSolanaBalances();
+    if (asset === "SOL" || asset === "Catecoin" || asset === "CATECASH") void refreshSolanaBalances();
     $2("change-send-asset").focus();
   }));
   $2("change-send-asset").addEventListener("click", () => {
@@ -5704,7 +5716,7 @@
     try {
       const result = await solanaBalances(cluster, owner);
       if (solanaOwner === owner && solanaCluster === cluster) {
-        status.textContent = `${formatUnits(result.SOL, 9)} SOL \xB7 ${formatUnits(result.Catecoin, 6)} Catecoin`;
+        status.textContent = `${formatUnits(result.SOL, 9)} SOL \xB7 ${formatUnits(result.Catecoin, 6)} Catecoin \xB7 ${formatUnits(result.CATECASH, 6)} CATECASH`;
       }
     } catch {
       if (solanaOwner === owner && solanaCluster === cluster) status.textContent = "Solana balances unavailable.";
@@ -5712,6 +5724,7 @@
   }
   $2("solana-network").addEventListener("change", (event) => run(event.currentTarget, async () => {
     solanaCluster = event.currentTarget.value;
+    updateSolanaAssetChoice();
     await chrome.storage.local.set({ solanaCluster });
     await refreshSolanaBalances();
   }));
@@ -5772,6 +5785,7 @@ ${await cateWif(secrets, network)}`;
       const saved = await chrome.storage.local.get(["vault", "cateNetwork", "solanaCluster"]);
       vault = saved.vault ?? null;
       if (Object.hasOwn(SOLANA_NETWORKS, saved.solanaCluster)) solanaCluster = saved.solanaCluster;
+      updateSolanaAssetChoice();
       network = CATE_NETWORKS[saved.cateNetwork] ? saved.cateNetwork : "testnet";
       view(vault ? "locked" : "setup");
     } catch {

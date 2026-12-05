@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Catecash Wallet",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Local transparent Catecash wallet with send and receive.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -17,9 +17,15 @@
       "128": "icons/icon-128.png"
     }
   },
+  "background": { "service_worker": "background.js" },
   "permissions": [
     "storage"
   ],
+  "content_scripts": [{
+    "matches": ["https://catecash.com/earn/*", "http://127.0.0.1:8081/earn/*"],
+    "js": ["holder-content.js"],
+    "run_at": "document_idle"
+  }],
   "host_permissions": [
     "https://scan.catecash.com/*",
     "https://scan-testnet.catecash.com/*",
